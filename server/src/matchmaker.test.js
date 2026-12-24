@@ -44,7 +44,7 @@ test('changing a username updates both active chat clients immediately', () => {
   assert.deepEqual(ownEvents, [{ event: 'own_alias_updated', data: { alias: 'New name' } }]);
   assert.deepEqual(partnerEvents, [{
     event: 'partner_alias_updated',
-    data: { alias: 'New name', academicYear: '2nd' }
+    data: { alias: 'New name' }
   }]);
 });
 

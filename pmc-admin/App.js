@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -18,12 +18,56 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
-import { File } from 'expo-file-system';
 import { VideoView, useVideoPlayer } from 'expo-video';
 
 const API_URL = (process.env.EXPO_PUBLIC_API_URL || 'https://pmcleela-api.me').replace(/\/+$/, '');
 const REPORT_FILTERS = ['pending', 'resolved', 'dismissed'];
 const APP_LOGO = require('./assets/app-logo.png');
+
+let sessionExpiredHandler = null;
+
+function notifySessionExpired() {
+  if (sessionExpiredHandler) sessionExpiredHandler();
+}
+
+async function readJsonResponse(response, token, label) {
+  let text = '';
+  try {
+    text = await response.text();
+  } catch (error) {
+    throw new Error(`${label} failed (HTTP ${response.status}).`);
+  }
+  let result = null;
+  let parseFailed = false;
+  if (text) {
+    try {
+      result = JSON.parse(text);
+    } catch (error) {
+      parseFailed = true;
+    }
+  }
+  if (!response.ok || !result?.success) {
+    const error = new Error(
+      result?.message ||
+      (parseFailed
+        ? `${label} returned an unreadable response (HTTP ${response.status}).`
+        : `${label} failed (HTTP ${response.status}).`)
+    );
+    error.statusCode = response.status;
+    if (
+      token &&
+      (response.status === 401 || /sign-in has expired|session (?:has )?expired|invalid token/i.test(error.message))
+    ) {
+      error.isAuthError = true;
+      notifySessionExpired();
+    }
+    throw error;
+  }
+  if (parseFailed || !result) {
+    throw new Error(`${label} returned an unreadable response (HTTP ${response.status}).`);
+  }
+  return result;
+}
 
 async function request(path, token, options = {}) {
   const response = await fetch(`${API_URL}${path}`, {
@@ -34,11 +78,7 @@ async function request(path, token, options = {}) {
       ...options.headers
     }
   });
-  const result = await response.json();
-  if (!response.ok || !result.success) {
-    throw new Error(result.message || `Request failed (${response.status}).`);
-  }
-  return result;
+  return readJsonResponse(response, token, 'Request');
 }
 
 async function uploadRequest(path, token, body) {
@@ -47,11 +87,7 @@ async function uploadRequest(path, token, body) {
     headers: { Authorization: `Bearer ${token}` },
     body
   });
-  const result = await response.json();
-  if (!response.ok || !result.success) {
-    throw new Error(result.message || `Upload failed (${response.status}).`);
-  }
-  return result;
+  return readJsonResponse(response, token, 'Upload');
 }
 
 function VideoCard({ reel }) {
@@ -139,39 +175,95 @@ export default function App() {
     academicYear: '1st Year',
     hostel: ''
   });
+  const loadRequestRef = useRef(0);
+
+  const resetSession = useCallback((message = '') => {
+    loadRequestRef.current += 1;
+    setToken('');
+    setEmail('');
+    setPassword('');
+    setTab('reports');
+    setUsers([]);
+    setReels([]);
+    setReports([]);
+    setDeletionRequests([]);
+    setBroadcasts([]);
+    setAppReleases([]);
+    setNotificationsEnabled(null);
+    setNotificationSettingsBusy(false);
+    setReportFilter('pending');
+    setReelOwnerFilter(null);
+    setLoading(false);
+    setLoadError(message);
+    setAddUserVisible(false);
+    setAddUserBusy(false);
+    setBroadcastTitle('');
+    setBroadcastMessage('');
+    setBroadcastBusy(false);
+    setReleaseVersionName('');
+    setReleaseVersionCode('');
+    setReleaseNotes('');
+    setApkAsset(null);
+    setReleaseBusy(false);
+    setNewUser({
+      email: '',
+      password: '',
+      anonymousName: '',
+      phone: '',
+      gender: 'female',
+      academicYear: '1st Year',
+      hostel: ''
+    });
+  }, []);
+
+  useEffect(() => {
+    sessionExpiredHandler = () => resetSession('Your admin session expired. Sign in again.');
+    return () => {
+      sessionExpiredHandler = null;
+    };
+  }, [resetSession]);
 
   const loadTab = useCallback(async () => {
     if (!token) return;
+    const requestId = loadRequestRef.current + 1;
+    loadRequestRef.current = requestId;
     setLoading(true);
     setLoadError('');
     try {
       if (tab === 'users') {
         const result = await request('/api/admin/users', token);
+        if (requestId !== loadRequestRef.current) return;
         setUsers(result.data);
       } else if (tab === 'reels') {
         const result = await request('/api/admin/reels', token);
+        if (requestId !== loadRequestRef.current) return;
         setReels(result.data);
       } else if (tab === 'broadcast') {
         const result = await request('/api/admin/announcements', token);
+        if (requestId !== loadRequestRef.current) return;
         setBroadcasts(result.data);
       } else if (tab === 'update') {
         const result = await request('/api/admin/app-releases', token);
+        if (requestId !== loadRequestRef.current) return;
         setAppReleases(result.data);
       } else if (tab === 'notifications') {
         const result = await request('/api/admin/notification-settings', token);
+        if (requestId !== loadRequestRef.current) return;
         setNotificationsEnabled(result.data.enabled);
       } else if (tab === 'account-deletions') {
         const result = await request('/api/admin/account-deletion-requests', token);
+        if (requestId !== loadRequestRef.current) return;
         setDeletionRequests(result.data);
       } else {
         const result = await request(`/api/admin/reports?status=${reportFilter}`, token);
+        if (requestId !== loadRequestRef.current) return;
         setReports(result.data);
       }
     } catch (error) {
+      if (requestId !== loadRequestRef.current || error?.isAuthError) return;
       setLoadError(error.message);
-      if (error.message.toLowerCase().includes('sign-in has expired')) setToken('');
     } finally {
-      setLoading(false);
+      if (requestId === loadRequestRef.current) setLoading(false);
     }
   }, [reportFilter, tab, token]);
 
@@ -219,6 +311,7 @@ export default function App() {
       });
       Alert.alert('Account created', 'The student account is verified and ready to sign in.');
     } catch (error) {
+      if (error?.isAuthError) return;
       Alert.alert('Could not add user', error.message);
     } finally {
       setAddUserBusy(false);
@@ -243,6 +336,7 @@ export default function App() {
           : `Expo accepted ${delivery.sent} of ${delivery.registeredDevices} registered-device notifications. Device delivery depends on Android permissions and connectivity.${delivery.failed ? ` ${delivery.failed} failed; users can still see the message in Me.` : ''}${delivery.errors?.[0] ? `\n${delivery.errors[0]}` : ''}`
       );
     } catch (error) {
+      if (error?.isAuthError) return;
       Alert.alert('Could not send broadcast', error.message);
     } finally {
       setBroadcastBusy(false);
@@ -259,11 +353,12 @@ export default function App() {
       setNotificationsEnabled(result.data.enabled);
       Alert.alert(
         result.data.enabled ? 'Notifications enabled' : 'Notifications paused',
-        result.data.enabled
-          ? 'Push alerts and new in-app notifications will be sent again.'
-          : 'Push alerts and new in-app notifications for reels, broadcasts, and app updates are paused.'
+              result.data.enabled
+                ? 'Push alerts and new in-app notifications will be sent again.'
+                : 'Push alerts and new in-app notifications for reels, broadcasts, and app updates are paused.'
       );
     } catch (error) {
+      if (error?.isAuthError) return;
       Alert.alert('Could not update notifications', error.message);
     } finally {
       setNotificationSettingsBusy(false);
@@ -286,6 +381,7 @@ export default function App() {
               });
               setBroadcasts(previous => previous.filter(item => item.id !== broadcast.id));
             } catch (error) {
+              if (error?.isAuthError) return;
               Alert.alert('Could not delete notification', error.message);
             }
           }
@@ -327,7 +423,11 @@ export default function App() {
       body.append('versionName', releaseVersionName.trim());
       body.append('versionCode', releaseVersionCode.trim());
       body.append('notes', releaseNotes.trim());
-      body.append('apk', new File(apkAsset.uri), apkAsset.name);
+      body.append('apk', {
+        uri: apkAsset.uri,
+        name: apkAsset.name || 'pmc-leela-update.apk',
+        type: apkAsset.mimeType || 'application/vnd.android.package-archive'
+      });
       const result = await uploadRequest('/api/admin/app-releases', token, body);
       setAppReleases(previous => [result.data, ...previous]);
       setApkAsset(null);
@@ -341,6 +441,7 @@ export default function App() {
           : `Version ${result.data.versionName} is available in the student app. Expo accepted ${result.delivery.sent} of ${result.delivery.registeredDevices} registered-device notifications. Students can also find the update in Me.${result.delivery.errors?.[0] ? `\n${result.delivery.errors[0]}` : ''}`
       );
     } catch (error) {
+      if (error?.isAuthError) return;
       Alert.alert('Could not publish update', error.message);
     } finally {
       setReleaseBusy(false);
@@ -358,11 +459,12 @@ export default function App() {
           style: 'destructive',
           onPress: async () => {
             try {
-              await request(`/api/admin/users/${encodeURIComponent(user.id)}`, token, { method: 'DELETE' });
+              const result = await request(`/api/admin/users/${encodeURIComponent(user.id)}`, token, { method: 'DELETE' });
               setUsers(previous => previous.filter(item => item.id !== user.id));
               setReels(previous => previous.filter(item => item.creatorId !== user.id));
-              Alert.alert('Account removed', 'The account and its stored reels have been deleted.');
+              Alert.alert('Account removed', result.warning || 'The account and its stored reels have been deleted.');
             } catch (error) {
+              if (error?.isAuthError) return;
               Alert.alert('Could not remove account', error.message);
             }
           }
@@ -382,7 +484,7 @@ export default function App() {
           style: 'destructive',
           onPress: async () => {
             try {
-              await request(`/api/admin/reels/${encodeURIComponent(reel.id)}`, token, { method: 'DELETE' });
+              const result = await request(`/api/admin/reels/${encodeURIComponent(reel.id)}`, token, { method: 'DELETE' });
               setReels(previous => previous.filter(item => item.id !== reel.id));
               setReports(previous => previous.filter(item => item.reelId !== reel.id));
               setUsers(previous => previous.map(user => (
@@ -390,8 +492,9 @@ export default function App() {
                   ? { ...user, reelsCount: Math.max(0, (user.reelsCount || 0) - 1) }
                   : user
               )));
-              Alert.alert('Reel deleted', 'The video object was removed from storage.');
+              Alert.alert('Reel deleted', result.warning || 'The reel and its stored video were deleted.');
             } catch (error) {
+              if (error?.isAuthError) return;
               Alert.alert('Could not delete reel', error.message);
             }
           }
@@ -408,6 +511,7 @@ export default function App() {
       });
       setReports(previous => previous.filter(item => item.id !== report.id));
     } catch (error) {
+      if (error?.isAuthError) return;
       Alert.alert('Could not update report', error.message);
     }
   };
@@ -443,6 +547,7 @@ export default function App() {
                   : 'The student account remains active.')
               );
             } catch (error) {
+              if (error?.isAuthError) return;
               Alert.alert('Could not process request', error.message);
             }
           }
@@ -520,7 +625,7 @@ export default function App() {
           </TouchableOpacity>
         </View>
         <Text style={styles.reelCaption}>{item.caption || 'No caption'}</Text>
-        <Text style={styles.reelStats}>{item.likesCount || 0} likes  ·  {item.commentsCount || 0} comments  ·  ID {item.id}</Text>
+        <Text style={styles.reelStats}>{item.viewsCount || 0} views  ·  {item.likesCount || 0} likes  ·  {item.commentsCount || 0} comments  ·  ID {item.id}</Text>
         {Array.isArray(item.comments) && item.comments.length > 0 && (
           <View style={styles.commentList}>
             <Text style={styles.subheading}>Comments ({item.comments.length})</Text>
@@ -692,7 +797,11 @@ export default function App() {
           <Text style={styles.composerTitle}>All student notifications</Text>
           <Text style={styles.composerHint}>
             {notificationsEnabled === null
-              ? 'Loading the current setting…'
+              ? loading
+                ? 'Loading the current setting…'
+                : loadError
+                  ? 'Could not load the current setting. Pull to refresh or tap the refresh button above.'
+                  : 'The current setting has not been loaded yet.'
               : notificationsEnabled
                 ? 'On: reel alerts, broadcasts, and app-update alerts can notify students.'
                 : 'Paused: reel alerts and every other student notification are stopped.'}
@@ -702,12 +811,12 @@ export default function App() {
           accessibilityLabel="Enable notifications for all students"
           value={notificationsEnabled === true}
           onValueChange={updateNotificationsEnabled}
-          disabled={notificationsEnabled === null || notificationSettingsBusy}
+          disabled={notificationsEnabled === null || loading || notificationSettingsBusy}
           trackColor={{ false: '#374151', true: '#9d174d' }}
           thumbColor={notificationsEnabled ? '#f9a8d4' : '#d1d5db'}
         />
       </View>
-      {notificationSettingsBusy ? (
+      {notificationSettingsBusy || (loading && notificationsEnabled === null) ? (
         <ActivityIndicator style={styles.notificationSettingsLoader} color="#ec4899" />
       ) : null}
       <Text style={styles.notificationSettingsNote}>
@@ -782,7 +891,7 @@ export default function App() {
             <Text style={styles.screenTitle}>Admin console</Text>
           </View>
         </View>
-        <TouchableOpacity style={styles.logoutButton} onPress={() => setToken('')}>
+        <TouchableOpacity style={styles.logoutButton} onPress={() => resetSession()}>
           <Ionicons name="log-out-outline" size={19} color="#d8dbea" />
         </TouchableOpacity>
       </View>
@@ -844,7 +953,7 @@ export default function App() {
                   : 'Private administrator view'}
           </Text>
         </View>
-        <TouchableOpacity style={styles.refreshButton} onPress={loadTab}>
+        <TouchableOpacity style={styles.refreshButton} onPress={() => loadTab()}>
           <Ionicons name="refresh" size={18} color="#e2e8f0" />
         </TouchableOpacity>
       </View>
@@ -880,30 +989,31 @@ export default function App() {
       )}
 
       {loadError ? <Text style={styles.errorText}>{loadError}</Text> : null}
-      {loading ? <ActivityIndicator style={styles.loader} size="large" color="#ec4899" /> : (
-        <FlatList
-          style={styles.mainList}
-          data={data}
-          keyExtractor={item => item.id}
-          renderItem={
-            tab === 'account-deletions' ? renderDeletionRequest
-              : tab === 'users' ? renderUser
-              : tab === 'reels' ? renderReel
-                : tab === 'reports' ? renderReport
-                  : tab === 'broadcast' ? renderBroadcast
-                    : renderRelease
-          }
-          ListHeaderComponent={
-            tab === 'notifications' ? renderNotificationSettings()
-              : tab === 'broadcast' ? renderBroadcastComposer()
-              : tab === 'update' ? renderReleaseComposer()
-                : null
-          }
-          contentContainerStyle={styles.listContent}
-          refreshing={loading}
-          onRefresh={loadTab}
-          ListEmptyComponent={
-            tab === 'notifications' ? null :
+      <FlatList
+        style={styles.mainList}
+        data={data}
+        keyExtractor={item => item.id}
+        renderItem={
+          tab === 'account-deletions' ? renderDeletionRequest
+            : tab === 'users' ? renderUser
+            : tab === 'reels' ? renderReel
+              : tab === 'reports' ? renderReport
+                : tab === 'broadcast' ? renderBroadcast
+                  : renderRelease
+        }
+        ListHeaderComponent={
+          tab === 'notifications' ? renderNotificationSettings()
+            : tab === 'broadcast' ? renderBroadcastComposer()
+            : tab === 'update' ? renderReleaseComposer()
+              : null
+        }
+        contentContainerStyle={styles.listContent}
+        refreshing={loading}
+        onRefresh={() => loadTab()}
+        ListEmptyComponent={
+          loading ? (
+            <ActivityIndicator style={styles.loader} size="large" color="#ec4899" />
+          ) : tab === 'notifications' ? null : (
             <View style={styles.emptyState}>
               <Ionicons
                 name={
@@ -926,9 +1036,9 @@ export default function App() {
                         : 'No app releases published'}
               </Text>
             </View>
-          }
-        />
-      )}
+          )
+        }
+      />
 
       <Modal visible={addUserVisible} transparent animationType="slide" onRequestClose={() => setAddUserVisible(false)}>
         <KeyboardAvoidingView style={styles.modalBackdrop} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>

@@ -5,7 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
@@ -25,6 +27,8 @@ class ReelUploadService : Service() {
   private val executor = Executors.newSingleThreadExecutor()
   private var activeFileFieldName = "video"
   private var lastNotifiedProgress = -1
+  @Volatile
+  private var currentUploadId: String? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -38,49 +42,65 @@ class ReelUploadService : Service() {
     if (uploadId.isNullOrBlank() || uploadUrl.isNullOrBlank() || fileUri.isNullOrBlank() ||
       fieldsJson.isNullOrBlank() || headersJson.isNullOrBlank() ||
       (fileFieldName != "video" && fileFieldName != "audio")) {
-      getSharedPreferences(PREFERENCES, 0).edit()
-        .putString("status", "failed")
-        .putString("error", "The upload request was incomplete.")
-        .apply()
-      uploadId?.let { finishUpload(it) }
+      if (!uploadId.isNullOrBlank()) {
+        updateStateIfActive(uploadId) {
+          it.putString("status", "failed")
+            .putString("error", "The upload request was incomplete.")
+        }
+        finishUpload(uploadId)
+      }
       stopSelf(startId)
       return START_NOT_STICKY
     }
     if (!isUploadActive(uploadId)) {
-      getSharedPreferences(PREFERENCES, 0).edit()
-        .putString("status", "failed")
-        .putString("error", "The upload request is no longer active.")
-        .apply()
       stopSelf(startId)
       return START_NOT_STICKY
     }
 
+    currentUploadId = uploadId
     activeFileFieldName = fileFieldName
     lastNotifiedProgress = -1
-    getSharedPreferences(PREFERENCES, 0).edit()
-      .putString("uploadId", uploadId)
-      .putString("status", "running")
-      .putInt("progress", 0)
-      .putInt("responseCode", 0)
-      .remove("responseBody")
-      .remove("error")
-      .apply()
-
-    ensureNotificationChannel()
-    startForegroundCompat(buildNotification(
-      0,
-      if (fileFieldName == "audio") "Preparing selected music" else "Preparing your reel"
-    ))
-    executor.execute {
-      performUpload(
-        uploadId,
-        uploadUrl,
-        Uri.parse(fileUri),
-        fileFieldName,
-        JSONObject(fieldsJson),
-        JSONObject(headersJson)
-      )
+    if (!updateStateIfActive(uploadId) {
+        it.putString("uploadId", uploadId)
+          .putString("status", "running")
+          .putInt("progress", 0)
+          .putInt("responseCode", 0)
+          .remove("responseBody")
+          .remove("error")
+      }) {
       stopSelf(startId)
+      return START_NOT_STICKY
+    }
+
+    try {
+      ensureNotificationChannel()
+      startForegroundCompat(buildNotification(
+        0,
+        if (fileFieldName == "audio") "Preparing selected music" else "Preparing your reel"
+      ))
+      executor.execute {
+        performUpload(
+          uploadId,
+          uploadUrl,
+          Uri.parse(fileUri),
+          fileFieldName,
+          JSONObject(fieldsJson),
+          JSONObject(headersJson)
+        )
+        if (currentUploadId == uploadId) {
+          stopSelf(startId)
+        }
+      }
+    } catch (error: Exception) {
+      updateStateIfActive(uploadId) {
+        it.putString("status", "failed")
+          .putString("error", error.message ?: "The upload service could not be started.")
+          .putInt("responseCode", 0)
+      }
+      finishUpload(uploadId)
+      stopForegroundCompat(remove = true)
+      stopSelf(startId)
+      return START_NOT_STICKY
     }
     return START_NOT_STICKY
   }
@@ -94,6 +114,7 @@ class ReelUploadService : Service() {
     headers: JSONObject
   ) {
     var connection: HttpURLConnection? = null
+    var terminalStateSaved = false
     try {
       val boundary = "----LeelaReel${UUID.randomUUID().toString().replace("-", "")}"
       val filename = getFileName(fileUri, fileFieldName)
@@ -109,7 +130,7 @@ class ReelUploadService : Service() {
       val suffixBytes = suffix.toByteArray(StandardCharsets.UTF_8)
       val contentLength = if (fileSize >= 0) prefixBytes.size.toLong() + headerBytes.size + fileSize + suffixBytes.size else -1L
 
-      connection = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
+      val uploadConnection = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         doOutput = true
         connectTimeout = 60000
@@ -126,11 +147,16 @@ class ReelUploadService : Service() {
           setChunkedStreamingMode(BUFFER_SIZE)
         }
       }
+      connection = uploadConnection
+      setActiveConnection(uploadId, uploadConnection)
+      if (!isUploadActive(uploadId)) {
+        throw IllegalStateException("The upload was cancelled.")
+      }
 
       val input = contentResolver.openInputStream(fileUri)
         ?: throw IllegalStateException("Could not open the selected file.")
       input.use { source ->
-        BufferedOutputStream(connection.outputStream, BUFFER_SIZE).use { output ->
+        BufferedOutputStream(uploadConnection.outputStream, BUFFER_SIZE).use { output ->
           output.write(prefixBytes)
           output.write(headerBytes)
           val totalBytes = if (fileSize > 0) fileSize else -1L
@@ -138,6 +164,9 @@ class ReelUploadService : Service() {
           var sent = 0L
           BufferedInputStream(source, BUFFER_SIZE).use { video ->
             while (true) {
+              if (!isUploadActive(uploadId)) {
+                throw IllegalStateException("The upload was cancelled.")
+              }
               val read = video.read(buffer)
               if (read < 0) break
               output.write(buffer, 0, read)
@@ -153,8 +182,8 @@ class ReelUploadService : Service() {
         }
       }
 
-      val responseCode = connection.responseCode
-      val responseStream = if (responseCode in 200..299) connection.inputStream else connection.errorStream
+      val responseCode = uploadConnection.responseCode
+      val responseStream = if (responseCode in 200..299) uploadConnection.inputStream else uploadConnection.errorStream
       val responseBody = responseStream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() } ?: ""
       if (responseCode !in 200..299) {
         throw UploadResponseException(responseCode, responseBody)
@@ -164,39 +193,46 @@ class ReelUploadService : Service() {
         throw IllegalStateException(responseJson.optString("message", "The server rejected the reel upload."))
       }
 
-      getSharedPreferences(PREFERENCES, 0).edit()
-        .putString("status", "completed")
-        .putInt("progress", 100)
-        .putInt("responseCode", responseCode)
-        .putString("responseBody", responseBody)
-        .remove("error")
-        .apply()
       updateProgress(uploadId, 100)
-      if (fileFieldName == "audio") {
-        showFinishedNotification("Music ready", "Selected music is ready for your reel.", completed = true)
-      } else {
-        showFinishedNotification("Reel published", "Your reel is live on Leela.", completed = true)
+      if (isUploadActive(uploadId)) {
+        if (fileFieldName == "audio") {
+          showFinishedNotification("Music ready", "Selected music is ready for your reel.", completed = true)
+        } else {
+          showFinishedNotification("Reel published", "Your reel is live on Leela.", completed = true)
+        }
+      }
+      terminalStateSaved = completeStateIfActive(uploadId) {
+        it.putString("status", "completed")
+          .putInt("progress", 100)
+          .putInt("responseCode", responseCode)
+          .putString("responseBody", responseBody)
+          .remove("error")
       }
     } catch (error: Exception) {
-      getSharedPreferences(PREFERENCES, 0).edit()
-        .putString("status", "failed")
-        .putString("error", error.message ?: "The selected file could not be uploaded.")
-        .putInt("responseCode", (error as? UploadResponseException)?.responseCode ?: 0)
-        .putString("responseBody", (error as? UploadResponseException)?.responseBody ?: "")
-        .apply()
-      showFinishedNotification(
-        if (fileFieldName == "audio") "Music upload failed" else "Reel upload failed",
-        if (fileFieldName == "audio") {
-          "Could not upload your selected music. Open Leela and try again on a stable connection."
-        } else {
-          "Could not publish your reel. Open Leela and try again on a stable connection."
-        },
-        completed = false
-      )
+      if (isUploadActive(uploadId)) {
+        showFinishedNotification(
+          if (fileFieldName == "audio") "Music upload failed" else "Reel upload failed",
+          if (fileFieldName == "audio") {
+            "Could not upload your selected music. Open Leela and try again on a stable connection."
+          } else {
+            "Could not publish your reel. Open Leela and try again on a stable connection."
+          },
+          completed = false
+        )
+      }
+      terminalStateSaved = completeStateIfActive(uploadId) {
+        it.putString("status", "failed")
+          .putString("error", error.message ?: "The selected file could not be uploaded.")
+          .putInt("responseCode", (error as? UploadResponseException)?.responseCode ?: 0)
+          .putString("responseBody", (error as? UploadResponseException)?.responseBody ?: "")
+      }
     } finally {
       connection?.disconnect()
+      val wasTerminal = terminalStateSaved
       finishUpload(uploadId)
-      stopForeground(STOP_FOREGROUND_DETACH)
+      if (currentUploadId == uploadId) {
+        stopForegroundCompat(remove = !wasTerminal)
+      }
     }
   }
 
@@ -246,8 +282,18 @@ class ReelUploadService : Service() {
   private fun quoteHeader(value: String): String =
     value.replace("\\", "_").replace("\"", "_").replace("\r", "_").replace("\n", "_")
 
+  private fun updateStateIfActive(
+    uploadId: String,
+    update: (SharedPreferences.Editor) -> Unit
+  ): Boolean = applyStateIfActive(uploadId, applicationContext, update)
+
+  private fun completeStateIfActive(
+    uploadId: String,
+    update: (SharedPreferences.Editor) -> Unit
+  ): Boolean = completeState(uploadId, applicationContext, update)
+
   private fun updateProgress(uploadId: String, progress: Int) {
-    getSharedPreferences(PREFERENCES, 0).edit().putInt("progress", progress).apply()
+    if (!updateStateIfActive(uploadId) { it.putInt("progress", progress) }) return
     if (progress == 100 || progress >= lastNotifiedProgress + 2) {
       lastNotifiedProgress = progress
       val manager = getSystemService(NotificationManager::class.java)
@@ -314,8 +360,18 @@ class ReelUploadService : Service() {
     }
   }
 
+  private fun stopForegroundCompat(remove: Boolean) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+      stopForeground(if (remove) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
+    } else {
+      @Suppress("DEPRECATION")
+      stopForeground(remove)
+    }
+  }
+
   override fun onDestroy() {
-    executor.shutdown()
+    currentUploadId?.let { finishUpload(it) }
+    executor.shutdownNow()
     super.onDestroy()
   }
 
@@ -335,11 +391,13 @@ class ReelUploadService : Service() {
     private const val BUFFER_SIZE = 64 * 1024
     @Volatile
     private var activeUploadId: String? = null
+    private var activeConnection: HttpURLConnection? = null
 
     @Synchronized
     fun tryBeginUpload(uploadId: String): Boolean {
       if (activeUploadId != null) return false
       activeUploadId = uploadId
+      activeConnection = null
       return true
     }
 
@@ -347,8 +405,53 @@ class ReelUploadService : Service() {
     fun isUploadActive(uploadId: String): Boolean = activeUploadId == uploadId
 
     @Synchronized
+    fun setActiveConnection(uploadId: String, connection: HttpURLConnection) {
+      if (activeUploadId != uploadId) {
+        connection.disconnect()
+        return
+      }
+      activeConnection = connection
+    }
+
+    @Synchronized
+    fun applyStateIfActive(
+      uploadId: String,
+      context: Context,
+      update: (SharedPreferences.Editor) -> Unit
+    ): Boolean {
+      if (activeUploadId != uploadId) return false
+      val editor = context.getSharedPreferences(PREFERENCES, 0).edit()
+      update(editor)
+      editor.apply()
+      return true
+    }
+
+    @Synchronized
+    fun completeState(
+      uploadId: String,
+      context: Context,
+      update: (SharedPreferences.Editor) -> Unit
+    ): Boolean {
+      if (activeUploadId != uploadId) return false
+      val editor = context.getSharedPreferences(PREFERENCES, 0).edit()
+      update(editor)
+      editor.apply()
+      activeConnection = null
+      activeUploadId = null
+      return true
+    }
+
+    @Synchronized
     fun finishUpload(uploadId: String) {
-      if (activeUploadId == uploadId) activeUploadId = null
+      if (activeUploadId == uploadId) {
+        activeConnection?.disconnect()
+        activeConnection = null
+        activeUploadId = null
+      }
+    }
+
+    fun cancelUpload(uploadId: String?) {
+      if (uploadId != null) finishUpload(uploadId)
     }
   }
 }

@@ -8,7 +8,9 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.pmcleela.app",
+      "buildNumber": "1"
     },
     "android": {
       "googleServicesFile": "./google-services.json",
@@ -55,6 +57,14 @@
       ],
       "expo-font",
       "expo-video",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "PMC Leela needs access to your photos so you can share reel videos, chat images, and profile pictures.",
+          "cameraPermission": "PMC Leela needs camera access so you can record reels.",
+          "microphonePermission": "PMC Leela needs microphone access so recorded reels include audio."
+        }
+      ],
       [
         "expo-notifications",
         {

@@ -89,29 +89,19 @@ function publicUser(user, req) {
 }
 
 async function withPlayableVideoUrl(reel, req) {
-  if (reel.videoStorageKey) {
-    return { ...reel, videoUrl: await r2Storage.getVideoUrl(reel.videoStorageKey) };
-  }
-  let videoUrl = reel.videoUrl;
-  if (videoUrl && videoUrl.includes('/uploads/')) {
-    const filename = videoUrl.split('/uploads/').pop();
-    videoUrl = `${req.protocol}://${req.get('host')}/uploads/${filename}`;
-  }
-  return { ...reel, videoUrl };
-}
-
-async function removeReelFiles(deletion) {
-  for (const key of deletion.deletedReelStorageKeys) {
-    await r2Storage.deleteVideo(key);
-  }
-  for (const filename of deletion.deletedReelFiles) {
-    const safeFilename = path.basename(filename);
-    if (safeFilename !== filename) {
-      throw new Error('Refusing to delete a reel file outside the uploads directory.');
+  try {
+    if (reel.videoStorageKey) {
+      return { ...reel, videoUrl: await r2Storage.getVideoUrl(reel.videoStorageKey) };
     }
-    await fs.promises.unlink(path.join(uploadsDir, safeFilename)).catch((error) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
+    let videoUrl = reel.videoUrl;
+    if (videoUrl && videoUrl.includes('/uploads/')) {
+      const filename = videoUrl.split('/uploads/').pop();
+      videoUrl = `${req.protocol}://${req.get('host')}/uploads/${filename}`;
+    }
+    return { ...reel, videoUrl };
+  } catch (error) {
+    console.error(`[Reels] Could not prepare a playable video URL for reel ${reel?.id}:`, error);
+    return { ...reel, videoUrl: null, videoUnavailable: true };
   }
 }
 
@@ -375,7 +365,8 @@ const io = new Server(server, {
   cors: {
     origin: '*',
     methods: ['GET', 'POST']
-  }
+  },
+  maxHttpBufferSize: 8 * 1024 * 1024
 });
 
 const matchmaker = new Matchmaker(io);
@@ -410,22 +401,31 @@ io.on('connection', (socket) => {
 
   io.emit('online_stats', matchmaker.getOnlineStats());
 
-  // Enqueue user with gender, anonymous alias, and academic year
-  socket.on('search_partner', (data) => {
+  const runSafely = (label, handler) => (...args) => {
+    try {
+      const result = handler(...args);
+      if (result && typeof result.catch === 'function') {
+        result.catch(error => console.error(`[Socket] ${label} failed:`, error));
+      }
+    } catch (error) {
+      console.error(`[Socket] ${label} failed:`, error);
+    }
+  };
+
+  socket.on('search_partner', runSafely('search_partner', () => {
     const user = socket.data.studentUser;
-    if (isChatSocketBlocked(socket)) return;
+    if (!user || isChatSocketBlocked(socket)) return;
     console.log(`[PMC] ${socket.id} searching partner for account ${user.id}`);
     matchmaker.enqueue(socket, {
       gender: user.gender || 'male',
-      preferredAlias: user.anonymousName,
-      academicYear: user.academicYear
+      preferredAlias: user.anonymousName
     });
     io.emit('online_stats', matchmaker.getOnlineStats());
-  });
+  }));
 
-  socket.on('search_anonymous_user', async (data) => {
+  socket.on('search_anonymous_user', runSafely('search_anonymous_user', async (data) => {
     const user = socket.data.studentUser;
-    if (isChatSocketBlocked(socket)) return;
+    if (!user || isChatSocketBlocked(socket)) return;
     const anonymousName = typeof data?.anonymousName === 'string'
       ? data.anonymousName.trim()
       : '';
@@ -434,93 +434,90 @@ io.on('connection', (socket) => {
       return;
     }
 
-    try {
-      const targetUser = await db.findUserByAnonymousName(anonymousName);
-      if (!targetUser) {
-        socket.emit('anonymous_search_result', { status: 'not_found' });
-        return;
-      }
-
-      const status = matchmaker.connectToUser(socket, targetUser, {
-        gender: user.gender,
-        alias: user.anonymousName,
-        academicYear: user.academicYear
-      });
-      if (status !== 'matched') {
-        socket.emit('anonymous_search_result', {
-          status,
-          gender: targetUser.gender === 'female' ? 'female' : 'male',
-          alias: targetUser.anonymousName
-        });
-      }
-      io.emit('online_stats', matchmaker.getOnlineStats());
-    } catch (error) {
-      console.error('[PMC] Could not search for an anonymous user:', error);
-      socket.emit('anonymous_search_result', { status: 'error' });
+    const targetUser = await db.findUserByAnonymousName(anonymousName);
+    if (!targetUser) {
+      socket.emit('anonymous_search_result', { status: 'not_found' });
+      return;
     }
-  });
 
-  socket.on('send_message', (data) => {
-    if (isChatSocketBlocked(socket)) return;
-    matchmaker.sendMessage(socket, data.text);
-  });
+    const status = matchmaker.connectToUser(socket, targetUser, {
+      gender: user.gender,
+      alias: user.anonymousName
+    });
+    if (status !== 'matched') {
+      socket.emit('anonymous_search_result', {
+        status,
+        gender: targetUser.gender === 'female' ? 'female' : 'male',
+        alias: targetUser.anonymousName
+      });
+    }
+    io.emit('online_stats', matchmaker.getOnlineStats());
+  }));
 
-  socket.on('send_image', (data) => {
-    if (isChatSocketBlocked(socket)) return;
-    matchmaker.sendImage(socket, data.image);
-  });
+  socket.on('send_message', runSafely('send_message', (data) => {
+    if (isChatSocketBlocked(socket) || !data || typeof data !== 'object') return;
+    matchmaker.sendMessage(socket, data.text, data.replyTo);
+  }));
 
-  socket.on('typing_status', (data) => {
-    if (isChatSocketBlocked(socket)) return;
+  socket.on('send_image', runSafely('send_image', (data) => {
+    if (isChatSocketBlocked(socket) || !data || typeof data !== 'object') return;
+    matchmaker.sendImage(socket, data.image, data.replyTo);
+  }));
+
+  socket.on('typing_status', runSafely('typing_status', (data) => {
+    if (isChatSocketBlocked(socket) || !data || typeof data !== 'object') return;
     matchmaker.sendTyping(socket, data.isTyping);
-  });
+  }));
 
-  socket.on('next_partner', (data) => {
-    if (isChatSocketBlocked(socket)) return;
-    console.log(`[PMC] ${socket.id} skipped to next partner`);
+  socket.on('next_partner', runSafely('next_partner', () => {
     const user = socket.data.studentUser;
+    if (!user || isChatSocketBlocked(socket)) return;
+    console.log(`[PMC] ${socket.id} skipped to next partner`);
     matchmaker.next(socket, {
       gender: user.gender || 'male',
-      preferredAlias: user.anonymousName,
-      academicYear: user.academicYear
+      preferredAlias: user.anonymousName
     });
     io.emit('online_stats', matchmaker.getOnlineStats());
-  });
+  }));
 
-  socket.on('report_user', async (data, acknowledge) => {
+  socket.on('report_user', (data, acknowledge) => {
     if (typeof acknowledge !== 'function') return;
-    try {
-      const reporter = socket.data.studentUser;
-      const reportedUserId = matchmaker.getPartnerUserId(socket);
-      if (reporter.gender !== 'female') {
-        return acknowledge({ success: false, message: 'Only female students can report accounts from PMC chat.' });
+    (async () => {
+      try {
+        const reporter = socket.data.studentUser;
+        const reportedUserId = matchmaker.getPartnerUserId(socket);
+        if (reporter.gender !== 'female') {
+          return acknowledge({ success: false, message: 'Only female students can report accounts from PMC chat.' });
+        }
+        if (!reportedUserId) {
+          return acknowledge({ success: false, message: 'You can report an account only during an active PMC chat.' });
+        }
+        const report = await db.reportPmcChatUser(
+          reporter.id,
+          reportedUserId,
+          'Safety concern in PMC chat'
+        );
+        if (!report) {
+          return acknowledge({ success: false, message: 'The account could not be found. Please try again.' });
+        }
+        matchmaker.blockChatAccess(reportedUserId, report.blockedUntil);
+        acknowledge({ success: true });
+      } catch (error) {
+        console.error('[PMC] Could not process a chat report:', error);
+        acknowledge({ success: false, message: 'Could not submit this report. Please try again.' });
       }
-      if (!reportedUserId) {
-        return acknowledge({ success: false, message: 'You can report an account only during an active PMC chat.' });
-      }
-      const report = await db.reportPmcChatUser(
-        reporter.id,
-        reportedUserId,
-        'Safety concern in PMC chat'
-      );
-      if (!report) {
-        return acknowledge({ success: false, message: 'The account could not be found. Please try again.' });
-      }
-      matchmaker.blockChatAccess(reportedUserId, report.blockedUntil);
-      acknowledge({ success: true });
-    } catch (error) {
-      console.error('[PMC] Could not process a chat report:', error);
-      acknowledge({ success: false, message: 'Could not submit this report. Please try again.' });
-    }
+    })();
   });
 
-  socket.on('leave_chat', () => {
+  socket.on('leave_chat', runSafely('leave_chat', () => {
     matchmaker.leaveRoom(socket);
     io.emit('online_stats', matchmaker.getOnlineStats());
-  });
+  }));
 
   function isChatSocketBlocked(socket) {
-    const blockedUntil = Date.parse(socket.data.chatBlockedUntil || '');
+    const blockedUntil = Date.parse(
+      socket.data.chatBlockedUntil || socket.data.studentUser?.pmcChatBlockedUntil || ''
+    );
     if (!Number.isFinite(blockedUntil) || blockedUntil <= Date.now()) return false;
     socket.emit('chat_access_blocked', {
       message: CHAT_REPORT_BLOCK_MESSAGE,
@@ -572,7 +569,11 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
     }
     res.json({
       success: true,
-      data: users.map(user => ({ ...publicUser(user, req), reelsCount: reelCounts.get(user.id) || 0 }))
+      data: users.map(user => ({
+        ...publicUser(user, req),
+        phone: user.phone || '',
+        reelsCount: reelCounts.get(user.id) || 0
+      }))
     });
   } catch (error) {
     console.error('[Admin] Failed to list users:', error);
@@ -582,7 +583,7 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/users', requireAdmin, async (req, res) => {
   try {
-    const { email, password, gender, hostel, anonymousName, academicYear } = req.body || {};
+    const { email, password, gender, hostel, phone, anonymousName, academicYear } = req.body || {};
     if (
       typeof email !== 'string' ||
       typeof password !== 'string' ||
@@ -602,6 +603,7 @@ app.post('/api/admin/users', requireAdmin, async (req, res) => {
       password,
       gender,
       hostel: typeof hostel === 'string' ? hostel : '',
+      phone: typeof phone === 'string' ? phone : '',
       anonymousName,
       academicYear: typeof academicYear === 'string' ? academicYear : ''
     });
@@ -619,23 +621,24 @@ app.post('/api/admin/users', requireAdmin, async (req, res) => {
 
 app.delete('/api/admin/users/:id', requireAdmin, async (req, res) => {
   try {
-    const reels = (await db.getReels()).filter(reel => reel.creatorId === req.params.id);
-    const deletion = {
-      deletedReelStorageKeys: reels.map(reel => reel.videoStorageKey).filter(Boolean),
-      deletedReelFiles: reels.flatMap(reel => (
-        reel.videoUrl?.includes('/uploads/')
-          ? [reel.videoUrl.split('/uploads/').pop()]
-          : []
-      ))
-    };
-    await removeReelFiles(deletion);
     const result = await db.deleteUser(req.params.id);
     if (!result) return res.status(404).json({ success: false, message: 'User not found.' });
-    console.warn(`[Admin] Deleted user account ${req.params.id} and ${reels.length} reels`);
-    res.json({ success: true, deletedReels: reels.length });
+    const cleanupFailures = await cleanupDeletedAccountMedia(result);
+    const deletedReelIds = result.deletedReelIds || [];
+    for (const reelId of deletedReelIds) {
+      io.emit('reel_deleted', { reelId });
+    }
+    console.warn(`[Admin] Deleted user account ${req.params.id} and ${deletedReelIds.length} reels`);
+    res.json({
+      success: true,
+      deletedReels: deletedReelIds.length,
+      warning: cleanupFailures.length
+        ? `Account deleted, but media cleanup needs attention: ${cleanupFailures.join(', ')}.`
+        : undefined
+    });
   } catch (error) {
     console.error(`[Admin] Failed to delete user ${req.params.id}:`, error);
-    res.status(500).json({ success: false, message: 'Could not fully remove this account and its content.' });
+    res.status(500).json({ success: false, message: 'Could not remove this account and its content.' });
   }
 });
 
@@ -693,24 +696,22 @@ app.get('/api/admin/reels', requireAdmin, async (req, res) => {
 
 app.delete('/api/admin/reels/:id', requireAdmin, async (req, res) => {
   try {
-    const reel = await db.getReel(req.params.id);
-    if (!reel) return res.status(404).json({ success: false, message: 'Reel not found.' });
-    const deletion = {
-      deletedReelFiles: reel.videoUrl?.includes('/uploads/')
-        ? [reel.videoUrl.split('/uploads/').pop()]
-        : [],
-      deletedReelStorageKeys: reel.videoStorageKey ? [reel.videoStorageKey] : []
-    };
-    await removeReelFiles(deletion);
     const result = await db.deleteReel(req.params.id);
     if (!result) return res.status(404).json({ success: false, message: 'Reel not found.' });
+    const cleanupFailures = await cleanupDeletedAccountMedia(result);
+    io.emit('reel_deleted', { reelId: req.params.id });
     console.warn(`[Admin] Deleted reel ${req.params.id} and its stored video`);
-    res.json({ success: true });
+    res.json({
+      success: true,
+      warning: cleanupFailures.length
+        ? `Reel deleted, but media cleanup needs attention: ${cleanupFailures.join(', ')}.`
+        : undefined
+    });
   } catch (error) {
     console.error(`[Admin] Failed to delete reel ${req.params.id}:`, error);
-    res.status(502).json({
+    res.status(500).json({
       success: false,
-      message: 'Could not delete the reel from storage. Reel metadata was kept so deletion can be retried.'
+      message: 'Could not delete the reel. It was kept so deletion can be retried.'
     });
   }
 });
@@ -1543,8 +1544,10 @@ app.get('/api/reels/:id/comments', requireStudent, async (req, res) => {
 
 app.get('/api/reels/mine', requireStudent, async (req, res) => {
   try {
-    const reels = (await db.getReels(req.studentUser.id))
-      .filter(reel => reel.creatorId === req.studentUser.id);
+    const reels = await db.getReels(req.studentUser.id, {
+      creatorId: req.studentUser.id,
+      includeComments: false
+    });
     const data = await Promise.all(reels.map(reel => withPlayableVideoUrl(reel, req)));
     res.json({ success: true, count: data.length, data });
   } catch (error) {
@@ -1873,6 +1876,26 @@ app.post('/api/reels/:id/like', requireStudent, async (req, res) => {
   }
 });
 
+app.post('/api/reels/:id/view', requireStudent, async (req, res) => {
+  try {
+    const userId = req.studentUser.id;
+    const result = await db.recordReelView(req.params.id, userId);
+    if (!result) {
+      return res.status(404).json({ success: false, message: 'Reel not found.' });
+    }
+    if (result.counted) {
+      io.emit('reel_view_updated', {
+        reelId: req.params.id,
+        viewsCount: result.viewsCount
+      });
+    }
+    res.json({ success: true, data: result });
+  } catch (error) {
+    console.error('Reel view error:', error);
+    res.status(500).json({ success: false, message: 'Could not record reel view.' });
+  }
+});
+
 app.delete('/api/reels/:id', requireStudent, async (req, res) => {
   try {
     const reel = await db.getReel(req.params.id);
@@ -1881,20 +1904,21 @@ app.delete('/api/reels/:id', requireStudent, async (req, res) => {
       return res.status(403).json({ success: false, message: 'You can delete only reels uploaded by your account.' });
     }
 
-    await removeReelFiles({
-      deletedReelFiles: reel.videoUrl?.includes('/uploads/')
-        ? [reel.videoUrl.split('/uploads/').pop()]
-        : [],
-      deletedReelStorageKeys: reel.videoStorageKey ? [reel.videoStorageKey] : []
-    });
     const deletion = await db.deleteReel(req.params.id);
     if (!deletion) return res.status(404).json({ success: false, message: 'Reel not found.' });
-    res.json({ success: true });
+    const cleanupFailures = await cleanupDeletedAccountMedia(deletion);
+    io.emit('reel_deleted', { reelId: req.params.id });
+    res.json({
+      success: true,
+      warning: cleanupFailures.length
+        ? `Reel deleted, but media cleanup needs attention: ${cleanupFailures.join(', ')}.`
+        : undefined
+    });
   } catch (error) {
     console.error(`[Reels] Could not delete reel ${req.params.id}:`, error);
-    res.status(502).json({
+    res.status(500).json({
       success: false,
-      message: 'Could not delete this reel and its video. Please try again.'
+      message: 'Could not delete this reel. Please try again.'
     });
   }
 });
@@ -1912,6 +1936,11 @@ app.post('/api/reels/:id/report', requireStudent, async (req, res) => {
     ];
     if (!validReasons.includes(reason)) {
       return res.status(400).json({ success: false, message: 'Select a valid report reason.' });
+    }
+    const reel = await db.getReel(req.params.id);
+    if (!reel) return res.status(404).json({ success: false, message: 'Reel not found.' });
+    if (reel.creatorId === reporterId) {
+      return res.status(403).json({ success: false, message: 'You cannot report your own reel.' });
     }
     const report = await db.addReelReport(req.params.id, reporterId, reason);
     if (!report) return res.status(404).json({ success: false, message: 'Reel or account not found.' });

@@ -48,3 +48,42 @@ test('account deletion uses an extended interactive transaction and returns medi
     request: updatedRequest
   });
 });
+
+test('reel views are unique per user and report counted state', async () => {
+  const db = Object.create(PrismaDB.prototype);
+  let count = 0;
+  let duplicate = false;
+  let created = 0;
+  db.client = {
+    pmcReelView: {
+      create: async ({ data }) => {
+        if (duplicate) {
+          const error = new Error('duplicate');
+          error.code = 'P2002';
+          throw error;
+        }
+        created += 1;
+        count += 1;
+        return { ...data, createdAt: new Date() };
+      },
+      count: async () => count
+    },
+    pmcReel: {
+      findUnique: async ({ where }) => (
+        where.id === 'reel-1' ? { id: 'reel-1' } : null
+      )
+    }
+  };
+
+  assert.deepEqual(await db.recordReelView('reel-1', 'student-1'), {
+    counted: true,
+    viewsCount: 1
+  });
+  duplicate = true;
+  assert.deepEqual(await db.recordReelView('reel-1', 'student-1'), {
+    counted: false,
+    viewsCount: 1
+  });
+  assert.equal(created, 1);
+  assert.equal(await db.recordReelView('missing-reel', 'student-1'), null);
+});

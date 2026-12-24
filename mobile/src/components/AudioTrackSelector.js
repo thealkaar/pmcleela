@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Dimensions, PanResponder, StyleSheet, Text, View } from 'react-native';
 
 const TRACK_WIDTH = Dimensions.get('window').width - 72;
@@ -15,11 +15,18 @@ export default function AudioTrackSelector({
   onStartChange
 }) {
   const [trackWidth, setTrackWidth] = useState(TRACK_WIDTH);
-  const gesture = useRef({ start, duration, selectionDuration, trackWidth });
-  const dragOrigin = useRef({ start, duration, selectionDuration, trackWidth });
-  gesture.current = { start, duration, selectionDuration, trackWidth };
+  const [gesture] = useState(() => ({
+    current: { start, duration, selectionDuration, trackWidth, onStartChange }
+  }));
+  const [dragOrigin] = useState(() => ({
+    current: { start, duration, selectionDuration, trackWidth }
+  }));
 
-  const panResponder = useRef(PanResponder.create({
+  useEffect(() => {
+    gesture.current = { start, duration, selectionDuration, trackWidth, onStartChange };
+  }, [start, duration, selectionDuration, trackWidth, onStartChange]);
+
+  const [panResponder] = useState(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
     onPanResponderGrant: () => {
@@ -30,16 +37,17 @@ export default function AudioTrackSelector({
         start: initialStart,
         duration: trackDuration,
         selectionDuration: clipDuration,
-        trackWidth: width
+        trackWidth: width,
+        onStartChange: notifyStartChange
       } = dragOrigin.current;
       const maxStart = Math.max(0, trackDuration - clipDuration);
       const nextStart = Math.max(0, Math.min(
         initialStart + (state.dx / Math.max(1, width)) * trackDuration,
         maxStart
       ));
-      onStartChange(Math.round(nextStart * 10) / 10);
+      notifyStartChange?.(Math.round(nextStart * 10) / 10);
     }
-  })).current;
+  }));
 
   const selectedWidth = duration > 0
     ? Math.min(100, (selectionDuration / duration) * 100)

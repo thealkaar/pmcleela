@@ -15,7 +15,8 @@ import {
   Alert,
   Keyboard,
   KeyboardAvoidingView,
-  Platform
+  Platform,
+  AppState
 } from 'react-native';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import * as DocumentPicker from 'expo-document-picker';
@@ -222,7 +223,7 @@ function VideoStoryEditor({
       if (durationInitialized.current || !Number.isFinite(duration) || duration <= 0) return;
       durationInitialized.current = true;
       setTotalDuration(duration);
-      setTrimEnd(Math.min(15, duration));
+      setTrimEnd(Math.min(MAX_REEL_DURATION_SECONDS, duration));
       setVideoLoadError(null);
       if (!uploading) player.play();
     };
@@ -381,6 +382,13 @@ function VideoStoryEditor({
         return;
       }
       if (audio.mimeType && !audio.mimeType.startsWith('audio/')) {
+        Alert.alert('Unsupported File', 'Choose an audio file such as MP3, M4A, AAC, WAV, OGG, or FLAC.');
+        return;
+      }
+      const audioLabel = audio.name || audio.uri || '';
+      const audioExtensionMatch = /\.([a-z0-9]+)(?:[?#]|$)/i.exec(audioLabel);
+      const allowedAudioExtensions = ['mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac'];
+      if (audioExtensionMatch && !allowedAudioExtensions.includes(audioExtensionMatch[1].toLowerCase())) {
         Alert.alert('Unsupported File', 'Choose an audio file such as MP3, M4A, AAC, WAV, OGG, or FLAC.');
         return;
       }
@@ -660,11 +668,26 @@ function VideoStoryEditor({
   );
 }
 
-function ActiveReelVideo({ videoUrl, isMuted, isPaused }) {
+function ActiveReelVideo({ videoUrl, isMuted, isPaused, onVideoError }) {
+  const isPausedRef = useRef(isPaused);
+  const onVideoErrorRef = useRef(onVideoError);
+  const isAppActiveRef = useRef(
+    AppState.currentState !== 'background' && AppState.currentState !== 'inactive'
+  );
+  const errorReportedRef = useRef(false);
+
+  useEffect(() => {
+    isPausedRef.current = isPaused;
+  }, [isPaused]);
+
+  useEffect(() => {
+    onVideoErrorRef.current = onVideoError;
+  }, [onVideoError]);
+
   const player = useVideoPlayer(videoUrl, (videoPlayer) => {
     videoPlayer.loop = true;
     videoPlayer.muted = isMuted;
-    if (isPaused) {
+    if (isPaused || !isAppActiveRef.current) {
       videoPlayer.pause();
     } else {
       videoPlayer.play();
@@ -672,16 +695,44 @@ function ActiveReelVideo({ videoUrl, isMuted, isPaused }) {
   });
 
   useEffect(() => {
+    const reportError = (error) => {
+      if (errorReportedRef.current) return;
+      errorReportedRef.current = true;
+      console.warn('[Reels] Video playback failed:', error?.message || 'Playback error');
+      onVideoErrorRef.current?.();
+    };
+    const subscription = player.addListener('statusChange', ({ status, error }) => {
+      if (status === 'error') reportError(error);
+    });
+    if (player.status === 'error') reportError();
+    return () => subscription.remove();
+  }, [player]);
+
+  useEffect(() => {
     player.muted = isMuted;
   }, [isMuted, player]);
 
   useEffect(() => {
-    if (isPaused) {
+    if (isPaused || !isAppActiveRef.current) {
       player.pause();
     } else {
       player.play();
     }
   }, [isPaused, player]);
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const isActive = nextState === 'active';
+      if (isActive === isAppActiveRef.current) return;
+      isAppActiveRef.current = isActive;
+      if (!isActive) {
+        player.pause();
+      } else if (!isPausedRef.current) {
+        player.play();
+      }
+    });
+    return () => subscription.remove();
+  }, [player]);
 
   return (
     <VideoView
@@ -705,12 +756,23 @@ function ReelItem({
   onLike,
   onOpenComments,
   onShare,
-  onReport
+  onReport,
+  onVideoError,
+  onViewed
 }) {
   const [isPaused, setIsPaused] = useState(false);
   const playbackFeedback = useRef(new Animated.Value(0));
 
   useEffect(() => () => playbackFeedback.current.stopAnimation(), []);
+
+  useEffect(() => {
+    if (!isActive || !isTabActive) setIsPaused(false);
+  }, [isActive, isTabActive]);
+
+  useEffect(() => {
+    if (!isActive || !isTabActive || !item.videoUrl || item.videoUnavailable) return;
+    onViewed?.(item.id);
+  }, [isActive, isTabActive, item.id, item.videoUrl, item.videoUnavailable, onViewed]);
 
   const togglePlayPause = () => {
     setIsPaused((paused) => !paused);
@@ -734,11 +796,22 @@ function ReelItem({
   return (
     <View style={[styles.reelContainer, { height: height }]}>
       {isActive && isTabActive ? (
-        <ActiveReelVideo
-          videoUrl={item.videoUrl}
-          isMuted={isMuted}
-          isPaused={isPaused}
-        />
+        item.videoUrl ? (
+          <ActiveReelVideo
+            key={item.videoVersion || item.videoUrl}
+            videoUrl={item.videoUrl}
+            isMuted={isMuted}
+            isPaused={isPaused}
+            onVideoError={() => onVideoError?.(item.id)}
+          />
+        ) : (
+          <View style={[StyleSheet.absoluteFill, styles.videoUnavailableBox]}>
+            <Ionicons name="videocam-off-outline" size={40} color="#f472b6" />
+            <Text style={styles.videoUnavailableText}>
+              {item.videoUnavailable ? 'Video temporarily unavailable' : 'Video unavailable'}
+            </Text>
+          </View>
+        )
       ) : (
         <View style={[StyleSheet.absoluteFill, { backgroundColor: '#000000' }]} />
       )}
@@ -830,6 +903,16 @@ function ReelItem({
           <Text style={styles.actionCount}>{item.commentsCount || 0}</Text>
         </TouchableOpacity>
 
+        <View
+          style={styles.actionItem}
+          accessibilityLabel={`${item.viewsCount || 0} ${item.viewsCount === 1 ? 'view' : 'views'}`}
+        >
+          <View style={styles.actionIconCircle}>
+            <Ionicons name="eye-outline" size={22} color="#ffffff" />
+          </View>
+          <Text style={styles.actionCount}>{item.viewsCount || 0}</Text>
+        </View>
+
         <TouchableOpacity
           style={styles.actionItem}
           onPress={() => onShare(item)}
@@ -883,10 +966,23 @@ async function uploadMediaFile(
 
     return new Promise((resolve, reject) => {
       let polling = false;
+      const startedAt = Date.now();
+      const maxWaitMs = 10 * 60 * 1000;
       const poll = async () => {
         if (polling) return;
         polling = true;
         try {
+          if (Date.now() - startedAt > maxWaitMs) {
+            clearInterval(pollTimer);
+            try {
+              await BackgroundReelUpload.clearUploadState();
+            } catch (clearError) {
+              console.warn('[Reels] Could not clear timed-out upload state:', clearError);
+            }
+            const timeoutError = new Error('The upload took too long and was stopped. Check your connection, then try again.');
+            timeoutError.code = 'UPLOAD_TIMEOUT';
+            throw timeoutError;
+          }
           const state = await BackgroundReelUpload.getUploadState();
           if (state.uploadId !== uploadId) return;
           onProgress(Math.max(0, Math.min(99, Number(state.progress) || 0)));
@@ -926,12 +1022,17 @@ async function uploadMediaFile(
             throw new Error('The server response could not be read.');
           }
           if (!response.success) {
-            throw new Error('The server could not publish this reel.');
+            throw new Error(response.message || 'The server could not publish this reel.');
           }
           onProgress(100);
           resolve(response);
         } catch (error) {
           clearInterval(pollTimer);
+          try {
+            await BackgroundReelUpload.clearUploadState();
+          } catch (clearError) {
+            console.warn('[Reels] Could not clear upload state after failure:', clearError);
+          }
           reject(error);
         } finally {
           polling = false;
@@ -985,9 +1086,7 @@ async function uploadMediaFile(
     }
     if (result.status < 200 || result.status >= 300 || !response.success) {
       const uploadError = new Error(
-        result.status === 400 || result.status === 413
-          ? response.message || 'The selected file could not be uploaded.'
-          : 'The upload could not be completed.'
+        response.message || 'The upload could not be completed. Please try again.'
       );
       uploadError.statusCode = result.status;
       uploadError.code = result.status === 404 && url.includes('/api/reels/audio-upload')
@@ -1037,6 +1136,7 @@ export default function LeelaReelsScreen({
   currentUser,
   authToken,
   isTabActive = true,
+  refreshSignal = 0,
   reelIdToOpen = null,
   commentIdToOpen = null,
   onReelOpened,
@@ -1051,6 +1151,7 @@ export default function LeelaReelsScreen({
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMoreReels, setLoadingMoreReels] = useState(false);
   const [hasMoreReels, setHasMoreReels] = useState(false);
+  const [appendReelsFailed, setAppendReelsFailed] = useState(false);
   const [reelPageCursor, setReelPageCursor] = useState(null);
   const [reelHeight, setReelHeight] = useState(REEL_HEIGHT);
   const fetchRequestRef = useRef(null);
@@ -1061,6 +1162,15 @@ export default function LeelaReelsScreen({
   const feedShuffleSeedRef = useRef(Date.now());
   const reelOpenFetchRef = useRef(null);
   const openedCommentRequestRef = useRef(null);
+  const videoErrorRefreshRef = useRef(new Map());
+  const viewedReelIdsRef = useRef(new Set());
+  const lastRefreshSignalRef = useRef(refreshSignal);
+
+  const applyReels = (updater) => {
+    const nextReels = typeof updater === 'function' ? updater(reelsRef.current) : updater;
+    reelsRef.current = nextReels;
+    setReels(nextReels);
+  };
 
   const handleContainerLayout = (e) => {
     const { height } = e.nativeEvent.layout;
@@ -1073,7 +1183,11 @@ export default function LeelaReelsScreen({
   const [commentsModalVisible, setCommentsModalVisible] = useState(false);
   const [selectedReel, setSelectedReel] = useState(null);
   const selectedReelIdRef = useRef(null);
-  selectedReelIdRef.current = selectedReel?.id || null;
+  const commentsRequestGenerationRef = useRef(0);
+  const loadingCommentsRef = useRef(false);
+  const loadingRepliesRef = useRef({});
+  const commentPostingRef = useRef(false);
+  const reportSubmittingRef = useRef(false);
   const [reelToReport, setReelToReport] = useState(null);
   const [reportSubmitting, setReportSubmitting] = useState(false);
   const [commentText, setCommentText] = useState('');
@@ -1087,7 +1201,9 @@ export default function LeelaReelsScreen({
   const [replyingTo, setReplyingTo] = useState(null);
   const [expandedComments, setExpandedComments] = useState({});
   const expandedCommentsRef = useRef(expandedComments);
-  expandedCommentsRef.current = expandedComments;
+  useEffect(() => {
+    expandedCommentsRef.current = expandedComments;
+  }, [expandedComments]);
   const [repliesByComment, setRepliesByComment] = useState({});
   const [replyPages, setReplyPages] = useState({});
   const [loadingReplies, setLoadingReplies] = useState({});
@@ -1111,6 +1227,25 @@ export default function LeelaReelsScreen({
     isTabActiveRef.current = isTabActive;
   }, [isTabActive]);
 
+  const closeCommentsModal = () => {
+    commentsRequestGenerationRef.current += 1;
+    loadingCommentsRef.current = false;
+    loadingRepliesRef.current = {};
+    setLoadingComments(false);
+    setLoadingReplies({});
+    setCommentsModalVisible(false);
+    setSelectedReel(null);
+    selectedReelIdRef.current = null;
+    setReplyingTo(null);
+    setExpandedComments({});
+    setRepliesByComment({});
+    setReplyPages({});
+    setCommentPageCursor(null);
+    setHasMoreComments(false);
+    setCommentLoadError('');
+    setIsCommentKeyboardVisible(false);
+  };
+
   // Fetch reels from backend
   const fetchReels = ({
     waitForServer = true,
@@ -1127,7 +1262,10 @@ export default function LeelaReelsScreen({
       const deadline = Date.now() + (waitForServer ? REEL_FETCH_MAX_WAIT_MS : REEL_FETCH_TIMEOUT_MS);
       let lastError;
       if (!append) setReelsFetchFailed(false);
-      if (append) setLoadingMoreReels(true);
+      if (append) {
+        setLoadingMoreReels(true);
+        setAppendReelsFailed(false);
+      }
       if (reelsRef.current.length === 0) setLoading(true);
 
       try {
@@ -1179,10 +1317,10 @@ export default function LeelaReelsScreen({
             if (currentReelIndex < 0) {
               activeReelIdRef.current = combinedReels[0] ? String(combinedReels[0].id) : null;
             }
-            reelsRef.current = combinedReels;
-            setReels(combinedReels);
+            applyReels(combinedReels);
             setHasMoreReels(Boolean(data.hasMore));
             setReelPageCursor(data.nextCursor || null);
+            setAppendReelsFailed(false);
             setActiveReelIndex((previousIndex) => {
               if (previousIndex !== nextActiveIndex) {
                 shouldRestoreReelPositionRef.current = true;
@@ -1206,7 +1344,8 @@ export default function LeelaReelsScreen({
         }
 
         if (requestGeneration === fetchGenerationRef.current) {
-          if (!append) setReelsFetchFailed(true);
+          if (append) setAppendReelsFailed(true);
+          else setReelsFetchFailed(true);
           console.log('Error fetching reels from server:', lastError?.message || 'Connection timed out.');
         }
       } finally {
@@ -1228,7 +1367,7 @@ export default function LeelaReelsScreen({
 
   useEffect(() => {
     fetchReels();
-  }, [serverHost, authToken, isTabActive]);
+  }, [serverHost, authToken]);
 
   useEffect(() => {
     if (!shouldRestoreReelPositionRef.current) return undefined;
@@ -1257,9 +1396,24 @@ export default function LeelaReelsScreen({
     });
     socket.on('reel_like_updated', (event) => {
       if (typeof event?.reelId !== 'string' || !Number.isFinite(event.likesCount)) return;
-      setReels((prev) => prev.map((reel) => (
+      applyReels((prev) => prev.map((reel) => (
         reel.id === event.reelId ? { ...reel, likesCount: event.likesCount } : reel
       )));
+    });
+    socket.on('reel_view_updated', (event) => {
+      if (typeof event?.reelId !== 'string' || !Number.isFinite(event.viewsCount)) return;
+      applyReels((prev) => prev.map((reel) => (
+        reel.id === event.reelId
+          ? { ...reel, viewsCount: Math.max(Number(reel.viewsCount) || 0, event.viewsCount) }
+          : reel
+      )));
+    });
+    socket.on('reel_deleted', (event) => {
+      if (typeof event?.reelId !== 'string' || !event.reelId) return;
+      applyReels((prev) => prev.filter((reel) => reel.id !== event.reelId));
+      if (selectedReelIdRef.current === event.reelId) {
+        closeCommentsModal();
+      }
     });
     socket.on('reel_comment_added', (event) => {
       if (
@@ -1269,11 +1423,13 @@ export default function LeelaReelsScreen({
       ) return;
 
       const confirmedComment = { ...event.comment, pending: false };
-      setReels((prev) => prev.map((reel) => (
-        reel.id === event.reelId ? { ...reel, commentsCount: event.commentsCount } : reel
+      applyReels((prev) => prev.map((reel) => (
+        reel.id === event.reelId
+          ? { ...reel, commentsCount: Math.max(Number(reel.commentsCount) || 0, event.commentsCount) }
+          : reel
       )));
       setSelectedReel((prev) => prev?.id === event.reelId
-        ? { ...prev, commentsCount: event.commentsCount }
+        ? { ...prev, commentsCount: Math.max(Number(prev.commentsCount) || 0, event.commentsCount) }
         : prev);
 
       if (selectedReelIdRef.current !== event.reelId) return;
@@ -1284,22 +1440,22 @@ export default function LeelaReelsScreen({
             ? { ...comment, replyCount: event.parentReplyCount ?? comment.replyCount }
             : comment
         )));
-        if (expandedCommentsRef.current[parentId]) {
-          setRepliesByComment((prev) => {
-            const replies = prev[parentId] || [];
-            const pendingIndex = event.clientMutationId
-              ? replies.findIndex((reply) => reply.id === event.clientMutationId)
-              : -1;
-            if (pendingIndex >= 0) {
-              return {
-                ...prev,
-                [parentId]: replies.map((reply, index) => index === pendingIndex ? confirmedComment : reply)
-              };
-            }
-            if (replies.some((reply) => reply.id === confirmedComment.id)) return prev;
-            return { ...prev, [parentId]: [confirmedComment, ...replies] };
-          });
-        }
+        setRepliesByComment((prev) => {
+          const replies = prev[parentId];
+          if (!replies && !expandedCommentsRef.current[parentId]) return prev;
+          const existingReplies = replies || [];
+          const pendingIndex = event.clientMutationId
+            ? existingReplies.findIndex((reply) => reply.id === event.clientMutationId)
+            : -1;
+          if (pendingIndex >= 0) {
+            return {
+              ...prev,
+              [parentId]: existingReplies.map((reply, index) => index === pendingIndex ? confirmedComment : reply)
+            };
+          }
+          if (existingReplies.some((reply) => reply.id === confirmedComment.id)) return prev;
+          return { ...prev, [parentId]: [confirmedComment, ...existingReplies] };
+        });
       } else {
         setCommentItems((prev) => {
           const pendingIndex = event.clientMutationId
@@ -1320,72 +1476,103 @@ export default function LeelaReelsScreen({
     };
   }, [serverHost, authToken]);
 
-  useEffect(() => {
-    if (!reelIdToOpen || !isTabActive || loading || refreshing) return;
-
-    const reelIndex = reels.findIndex((reel) => String(reel.id) === String(reelIdToOpen));
-    if (reelsFetchFailed) {
-      Alert.alert('Could not open reel', 'Could not load reels. Check your connection and try again.');
-    } else if (reelIndex === -1) {
-      if (reelOpenFetchRef.current === String(reelIdToOpen)) return;
-      reelOpenFetchRef.current = String(reelIdToOpen);
-      void (async () => {
-        try {
-          const response = await fetch(
-            `${getBaseUrl(serverHost)}/api/reel/${encodeURIComponent(reelIdToOpen)}`,
-            { headers: authToken ? { Authorization: 'Bearer ' + authToken } : {} }
-          );
-          const result = await response.json();
-          if (!response.ok || !result.success || !result.data) {
-            throw new Error(result.message || 'This reel is no longer available.');
-          }
-          const updatedReels = reelsRef.current.some((reel) => reel.id === result.data.id)
-            ? reelsRef.current
-            : [result.data, ...reelsRef.current];
-          reelsRef.current = updatedReels;
-          setReels(updatedReels);
-        } catch (error) {
-          reelOpenFetchRef.current = null;
-          Alert.alert('Reel unavailable', error.message || 'This reel is no longer available.');
-          onReelOpened?.(reelIdToOpen);
-        }
-      })();
-      return;
-    } else {
-      activeReelIdRef.current = String(reels[reelIndex].id);
-      setActiveReelIndex(reelIndex);
-      reelsListRef.current?.scrollToIndex({ index: reelIndex, animated: false });
-      if (
-        commentIdToOpen &&
-        openedCommentRequestRef.current !== `${reelIdToOpen}:${commentIdToOpen}`
-      ) {
-        openedCommentRequestRef.current = `${reelIdToOpen}:${commentIdToOpen}`;
-        handleOpenComments(reels[reelIndex], String(commentIdToOpen));
-      }
-    }
-    onReelOpened?.(reelIdToOpen);
-  }, [
-    authToken,
-    commentIdToOpen,
-    isTabActive,
-    loading,
-    onReelOpened,
-    reelIdToOpen,
-    reels,
-    reelsFetchFailed,
-    refreshing,
-    serverHost
-  ]);
-
   const handleRefresh = () => {
     feedShuffleSeedRef.current += 1;
     activeReelIdRef.current = null;
     setHasMoreReels(false);
+    setAppendReelsFailed(false);
     setReelPageCursor(null);
     setRefreshing(true);
     setActiveReelIndex(0);
     reelsListRef.current?.scrollToOffset({ offset: 0, animated: false });
     fetchReels({ force: true, reshuffle: true });
+  };
+
+  useEffect(() => {
+    if (refreshSignal === lastRefreshSignalRef.current) return;
+    lastRefreshSignalRef.current = refreshSignal;
+    handleRefresh();
+  }, [refreshSignal]);
+
+  const handleVideoError = (reelId) => {
+    if (!reelId) return;
+    const attempts = videoErrorRefreshRef.current.get(reelId) || 0;
+    if (attempts >= 2) {
+      applyReels((prev) => prev.map((reel) => (
+        reel.id === reelId
+          ? { ...reel, videoUrl: null, videoUnavailable: true }
+          : reel
+      )));
+      return;
+    }
+    videoErrorRefreshRef.current.set(reelId, attempts + 1);
+    void (async () => {
+      try {
+        const response = await fetch(
+          `${getBaseUrl(serverHost)}/api/reel/${encodeURIComponent(reelId)}`,
+          { headers: authToken ? { Authorization: 'Bearer ' + authToken } : {} }
+        );
+        const result = await response.json();
+        if (!response.ok || !result.success || !result.data) {
+          throw new Error(result.message || 'Could not reload this reel.');
+        }
+        applyReels((prev) => prev.map((reel) => (
+          reel.id === reelId
+            ? {
+              ...reel,
+              videoUrl: result.data.videoUrl,
+              videoUnavailable: Boolean(result.data.videoUnavailable || !result.data.videoUrl),
+              videoVersion: Date.now()
+            }
+            : reel
+        )));
+      } catch (error) {
+        console.warn('[Reels] Could not refresh an expired video URL:', error.message);
+        applyReels((prev) => prev.map((reel) => (
+          reel.id === reelId
+            ? { ...reel, videoUrl: null, videoUnavailable: true }
+            : reel
+        )));
+      }
+    })();
+  };
+
+  const handleRecordReelView = (reelId) => {
+    if (!reelId || !authToken || viewedReelIdsRef.current.has(reelId)) return;
+    viewedReelIdsRef.current.add(reelId);
+    void (async () => {
+      try {
+        const response = await fetch(
+          `${getBaseUrl(serverHost)}/api/reels/${encodeURIComponent(reelId)}/view`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${authToken}` }
+          }
+        );
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || !result.success || !result.data) {
+          const error = new Error(result.message || 'Could not record view.');
+          error.statusCode = response.status;
+          throw error;
+        }
+        applyReels((prev) => prev.map((reel) => (
+          reel.id === reelId
+            ? {
+              ...reel,
+              viewsCount: Math.max(
+                Number(reel.viewsCount) || 0,
+                Number(result.data.viewsCount) || 0
+              )
+            }
+            : reel
+        )));
+      } catch (error) {
+        if (!error.statusCode || error.statusCode >= 500) {
+          viewedReelIdsRef.current.delete(reelId);
+        }
+        console.warn('[Reels] Could not record reel view:', error.message);
+      }
+    })();
   };
 
   const handleLike = (reelId) => {
@@ -1394,7 +1581,7 @@ export default function LeelaReelsScreen({
       Alert.alert('Sign in required', 'Please sign in again to like reels.');
       return;
     }
-    setReels((prev) => prev.map((reel) => {
+    applyReels((prev) => prev.map((reel) => {
       if (reel.id !== reelId) return reel;
       const isLiked = !reel.isLiked;
       return {
@@ -1421,7 +1608,7 @@ export default function LeelaReelsScreen({
       }
       queue.pending -= 1;
       if (queue.pending === 0) {
-        setReels((prev) => prev.map((reel) => (
+        applyReels((prev) => prev.map((reel) => (
           reel.id === reelId
             ? { ...reel, isLiked: result.data.isLiked, likesCount: result.data.likesCount }
             : reel
@@ -1433,17 +1620,27 @@ export default function LeelaReelsScreen({
       if (queue.pending === 0) {
         likeQueuesRef.current.delete(reelId);
         try {
-          const response = await fetch(`${getBaseUrl(serverHost)}/api/reels`, {
-            headers: { Authorization: `Bearer ${authToken}` }
-          });
+          const response = await fetch(
+            `${getBaseUrl(serverHost)}/api/reel/${encodeURIComponent(reelId)}`,
+            { headers: { Authorization: `Bearer ${authToken}` } }
+          );
+          if (response.status === 404) {
+            applyReels((prev) => prev.filter((reel) => reel.id !== reelId));
+            return;
+          }
           const result = await response.json();
-          if (!response.ok || !result.success || !Array.isArray(result.data)) {
+          if (!response.ok || !result.success || !result.data) {
             throw new Error(result.message || 'Could not refresh the reel.');
           }
-          const updatedReel = result.data.find((reel) => reel.id === reelId);
-          if (updatedReel) {
-            setReels((prev) => prev.map((reel) => reel.id === reelId ? updatedReel : reel));
-          }
+          applyReels((prev) => prev.map((reel) => (
+            reel.id === reelId
+              ? {
+                ...reel,
+                isLiked: result.data.isLiked,
+                likesCount: result.data.likesCount
+              }
+              : reel
+          )));
         } catch (refreshError) {
           console.log('Could not reconcile failed reel like:', refreshError.message);
         }
@@ -1458,12 +1655,22 @@ export default function LeelaReelsScreen({
     cursor = null,
     append = false
   } = {}) => {
+    if (!reelId) return null;
+    const requestGeneration = commentsRequestGenerationRef.current;
     if (parentCommentId) {
+      if (loadingRepliesRef.current[parentCommentId]) return null;
+      loadingRepliesRef.current[parentCommentId] = true;
       setLoadingReplies((prev) => ({ ...prev, [parentCommentId]: true }));
     } else {
+      if (loadingCommentsRef.current) return null;
+      loadingCommentsRef.current = true;
       setLoadingComments(true);
       setCommentLoadError('');
     }
+    const isCurrentRequest = () => (
+      requestGeneration === commentsRequestGenerationRef.current &&
+      selectedReelIdRef.current === reelId
+    );
     try {
       const query = new URLSearchParams({ limit: '20' });
       if (parentCommentId) query.set('parentCommentId', parentCommentId);
@@ -1473,6 +1680,7 @@ export default function LeelaReelsScreen({
         { headers: { Authorization: 'Bearer ' + authToken } }
       );
       const result = await response.json();
+      if (!isCurrentRequest()) return null;
       if (!response.ok || !result.success || !Array.isArray(result.data)) {
         throw new Error(result.message || 'Could not load comments.');
       }
@@ -1504,18 +1712,31 @@ export default function LeelaReelsScreen({
       }
       return result;
     } catch (error) {
+      if (!isCurrentRequest()) return null;
       if (!parentCommentId) setCommentLoadError(error.message || 'Could not load comments.');
       throw error;
     } finally {
-      if (parentCommentId) {
-        setLoadingReplies((prev) => ({ ...prev, [parentCommentId]: false }));
-      } else {
-        setLoadingComments(false);
+      if (requestGeneration === commentsRequestGenerationRef.current) {
+        if (parentCommentId) {
+          delete loadingRepliesRef.current[parentCommentId];
+          setLoadingReplies((prev) => ({ ...prev, [parentCommentId]: false }));
+        } else {
+          loadingCommentsRef.current = false;
+          setLoadingComments(false);
+        }
       }
     }
   };
 
   const handleOpenComments = (reel, focusCommentId = null) => {
+    if (!reel?.id) return;
+    commentsRequestGenerationRef.current += 1;
+    const requestGeneration = commentsRequestGenerationRef.current;
+    loadingCommentsRef.current = false;
+    loadingRepliesRef.current = {};
+    setLoadingComments(false);
+    setLoadingReplies({});
+    selectedReelIdRef.current = reel.id;
     setCommentAgeNow(Date.now());
     setSelectedReel(reel);
     setCommentItems([]);
@@ -1523,31 +1744,113 @@ export default function LeelaReelsScreen({
     setHasMoreComments(false);
     setCommentLoadError('');
     setReplyingTo(null);
+    expandedCommentsRef.current = {};
     setExpandedComments({});
     setRepliesByComment({});
     setReplyPages({});
     setCommentsModalVisible(true);
     loadCommentsPage(reel.id).then(async (firstPage) => {
+      if (!firstPage || requestGeneration !== commentsRequestGenerationRef.current) return;
       if (!focusCommentId) return;
       let loaded = firstPage.data;
       let cursor = firstPage.nextCursor;
       while (cursor && !loaded.some((comment) => comment.id === focusCommentId)) {
+        if (requestGeneration !== commentsRequestGenerationRef.current) return;
         const nextPage = await loadCommentsPage(reel.id, { cursor, append: true });
+        if (!nextPage) return;
         loaded = [...loaded, ...nextPage.data];
         cursor = nextPage.nextCursor;
       }
+      if (requestGeneration !== commentsRequestGenerationRef.current) return;
       if (!loaded.some((comment) => comment.id === focusCommentId)) return;
-      setExpandedComments((prev) => ({ ...prev, [focusCommentId]: true }));
+      expandedCommentsRef.current = { ...expandedCommentsRef.current, [focusCommentId]: true };
+      setExpandedComments(expandedCommentsRef.current);
       await loadCommentsPage(reel.id, { parentCommentId: focusCommentId });
+      if (requestGeneration !== commentsRequestGenerationRef.current) return;
       const index = loaded.findIndex((comment) => comment.id === focusCommentId);
-      requestAnimationFrame(() => commentsListRef.current?.scrollToIndex({ index, animated: true }));
+      if (index < 0) return;
+      requestAnimationFrame(() => {
+        if (requestGeneration !== commentsRequestGenerationRef.current) return;
+        try {
+          commentsListRef.current?.scrollToIndex({ index, animated: true });
+        } catch (scrollError) {
+          console.warn('[Comments] Could not scroll to the requested comment:', scrollError.message);
+        }
+      });
     }).catch((error) => {
-      console.warn('[Comments] Could not load the first comment page:', error.message);
+      if (requestGeneration === commentsRequestGenerationRef.current) {
+        console.warn('[Comments] Could not load the first comment page:', error.message);
+      }
     });
   };
 
+  useEffect(() => {
+    if (!reelIdToOpen) {
+      reelOpenFetchRef.current = null;
+      openedCommentRequestRef.current = null;
+      return;
+    }
+    if (!isTabActive || loading || refreshing) return;
+
+    const currentReels = reelsRef.current;
+    const reelIndex = currentReels.findIndex((reel) => String(reel.id) === String(reelIdToOpen));
+    if (reelIndex === -1) {
+      if (reelsFetchFailed) {
+        Alert.alert('Could not open reel', 'Could not load reels. Check your connection and try again.');
+        onReelOpened?.(reelIdToOpen);
+        return;
+      }
+      if (reelOpenFetchRef.current === String(reelIdToOpen)) return;
+      reelOpenFetchRef.current = String(reelIdToOpen);
+      void (async () => {
+        try {
+          const response = await fetch(
+            `${getBaseUrl(serverHost)}/api/reel/${encodeURIComponent(reelIdToOpen)}`,
+            { headers: authToken ? { Authorization: 'Bearer ' + authToken } : {} }
+          );
+          const result = await response.json();
+          if (!response.ok || !result.success || !result.data) {
+            throw new Error(result.message || 'This reel is no longer available.');
+          }
+          applyReels((previous) => previous.some((reel) => reel.id === result.data.id)
+            ? previous.map((reel) => reel.id === result.data.id ? { ...reel, ...result.data } : reel)
+            : [result.data, ...previous]);
+        } catch (error) {
+          reelOpenFetchRef.current = null;
+          Alert.alert('Reel unavailable', error.message || 'This reel is no longer available.');
+          onReelOpened?.(reelIdToOpen);
+        }
+      })();
+      return;
+    }
+
+    const targetReel = currentReels[reelIndex];
+    activeReelIdRef.current = String(targetReel.id);
+    setActiveReelIndex(reelIndex);
+    reelsListRef.current?.scrollToIndex({ index: reelIndex, animated: false });
+    if (
+      commentIdToOpen &&
+      openedCommentRequestRef.current !== `${reelIdToOpen}:${commentIdToOpen}`
+    ) {
+      openedCommentRequestRef.current = `${reelIdToOpen}:${commentIdToOpen}`;
+      handleOpenComments(targetReel, String(commentIdToOpen));
+    }
+    onReelOpened?.(reelIdToOpen);
+  }, [
+    authToken,
+    commentIdToOpen,
+    isTabActive,
+    loading,
+    onReelOpened,
+    reelIdToOpen,
+    reels,
+    reelsFetchFailed,
+    refreshing,
+    serverHost
+  ]);
+
   const handleLoadMoreComments = () => {
-    if (!selectedReel || !hasMoreComments || loadingComments) return;
+    if (!selectedReel?.id || !hasMoreComments || loadingCommentsRef.current || loadingComments) return;
     loadCommentsPage(selectedReel.id, {
       cursor: commentPageCursor,
       append: true
@@ -1557,9 +1860,24 @@ export default function LeelaReelsScreen({
   };
 
   const handleToggleReplies = (comment) => {
-    const expanded = Boolean(expandedComments[comment.id]);
-    setExpandedComments((prev) => ({ ...prev, [comment.id]: !expanded }));
-    if (!expanded && !repliesByComment[comment.id]) {
+    if (!selectedReel?.id) return;
+    const expanded = Boolean(expandedCommentsRef.current[comment.id]);
+    expandedCommentsRef.current = { ...expandedCommentsRef.current, [comment.id]: !expanded };
+    setExpandedComments(expandedCommentsRef.current);
+    if (!expanded && !repliesByComment[comment.id] && !loadingRepliesRef.current[comment.id]) {
+      loadCommentsPage(selectedReel.id, { parentCommentId: comment.id }).catch((error) => {
+        console.warn('[Comments] Could not load replies:', error.message);
+        Alert.alert('Could not load replies', error.message || 'Please try again.');
+      });
+    }
+  };
+
+  const handleStartReply = (comment) => {
+    if (!selectedReel?.id || comment.pending) return;
+    setReplyingTo({ id: comment.id, user: comment.user });
+    expandedCommentsRef.current = { ...expandedCommentsRef.current, [comment.id]: true };
+    setExpandedComments(expandedCommentsRef.current);
+    if (!repliesByComment[comment.id] && !loadingRepliesRef.current[comment.id]) {
       loadCommentsPage(selectedReel.id, { parentCommentId: comment.id }).catch((error) => {
         console.warn('[Comments] Could not load replies:', error.message);
         Alert.alert('Could not load replies', error.message || 'Please try again.');
@@ -1569,7 +1887,7 @@ export default function LeelaReelsScreen({
 
   const handleLoadMoreReplies = (commentId) => {
     const page = replyPages[commentId];
-    if (!page?.hasMore || loadingReplies[commentId]) return;
+    if (!selectedReel?.id || !page?.hasMore || loadingRepliesRef.current[commentId]) return;
     loadCommentsPage(selectedReel.id, {
       parentCommentId: commentId,
       cursor: page.cursor,
@@ -1601,7 +1919,7 @@ export default function LeelaReelsScreen({
 
   const handlePostComment = () => {
     const text = commentText.trim();
-    if (!text || !selectedReel || commentPosting) return;
+    if (!text || !selectedReel || commentPostingRef.current) return;
     const reelId = selectedReel.id;
     const userYear = currentUser?.academicYear || 'Student';
     const parentComment = replyingTo;
@@ -1615,6 +1933,7 @@ export default function LeelaReelsScreen({
       createdAt: new Date().toISOString(),
       pending: true
     };
+    commentPostingRef.current = true;
     if (parentComment) {
       setRepliesByComment((prev) => ({
         ...prev,
@@ -1631,7 +1950,7 @@ export default function LeelaReelsScreen({
     setSelectedReel((prev) => prev?.id === reelId
       ? { ...prev, commentsCount: (Number(prev.commentsCount) || 0) + 1 }
       : prev);
-    setReels((prev) => prev.map((reel) => (
+    applyReels((prev) => prev.map((reel) => (
       reel.id === reelId
         ? { ...reel, commentsCount: (Number(reel.commentsCount) || 0) + 1 }
         : reel
@@ -1658,17 +1977,19 @@ export default function LeelaReelsScreen({
         }
         const confirmedComment = { ...result.data, pending: false };
         if (parentComment) {
-          setRepliesByComment((prev) => {
-            const replies = prev[parentComment.id] || [];
-            if (replies.some((reply) => reply.id === confirmedComment.id)) return prev;
-            return {
-              ...prev,
-              [parentComment.id]: replies.map((reply) => (
-                reply.id === optimisticComment.id ? confirmedComment : reply
-              ))
-            };
-          });
-        } else {
+          if (selectedReelIdRef.current === reelId) {
+            setRepliesByComment((prev) => {
+              const replies = prev[parentComment.id] || [];
+              if (replies.some((reply) => reply.id === confirmedComment.id)) return prev;
+              return {
+                ...prev,
+                [parentComment.id]: replies.map((reply) => (
+                  reply.id === optimisticComment.id ? confirmedComment : reply
+                ))
+              };
+            });
+          }
+        } else if (selectedReelIdRef.current === reelId) {
           setCommentItems((prev) => {
             if (prev.some((comment) => comment.id === confirmedComment.id)) return prev;
             return prev.map((comment) => (
@@ -1677,41 +1998,44 @@ export default function LeelaReelsScreen({
           });
         }
         setSelectedReel((prev) => prev?.id === reelId
-          ? { ...prev, commentsCount: result.commentsCount }
+          ? { ...prev, commentsCount: Math.max(Number(prev.commentsCount) || 0, Number(result.commentsCount) || 0) }
           : prev);
-        setReels((prev) => prev.map((reel) => (
+        applyReels((prev) => prev.map((reel) => (
           reel.id === reelId
-            ? { ...reel, commentsCount: result.commentsCount }
+            ? { ...reel, commentsCount: Math.max(Number(reel.commentsCount) || 0, Number(result.commentsCount) || 0) }
             : reel
         )));
-        setReplyingTo(null);
+        if (selectedReelIdRef.current === reelId) setReplyingTo(null);
       } catch (error) {
-        if (parentComment) {
-          setRepliesByComment((prev) => ({
-            ...prev,
-            [parentComment.id]: (prev[parentComment.id] || [])
-              .filter((reply) => reply.id !== optimisticComment.id)
-          }));
-          setCommentItems((prev) => prev.map((comment) => (
-            comment.id === parentComment.id
-              ? { ...comment, replyCount: Math.max(0, (Number(comment.replyCount) || 1) - 1) }
-              : comment
-          )));
-        } else {
-          setCommentItems((prev) => prev.filter((comment) => comment.id !== optimisticComment.id));
+        if (selectedReelIdRef.current === reelId) {
+          if (parentComment) {
+            setRepliesByComment((prev) => ({
+              ...prev,
+              [parentComment.id]: (prev[parentComment.id] || [])
+                .filter((reply) => reply.id !== optimisticComment.id)
+            }));
+            setCommentItems((prev) => prev.map((comment) => (
+              comment.id === parentComment.id
+                ? { ...comment, replyCount: Math.max(0, (Number(comment.replyCount) || 1) - 1) }
+                : comment
+            )));
+          } else {
+            setCommentItems((prev) => prev.filter((comment) => comment.id !== optimisticComment.id));
+          }
         }
         setSelectedReel((prev) => prev?.id === reelId ? {
           ...prev,
           commentsCount: Math.max(0, (Number(prev.commentsCount) || 1) - 1)
         } : prev);
-        setReels((prev) => prev.map((reel) => (
+        applyReels((prev) => prev.map((reel) => (
           reel.id === reelId
             ? { ...reel, commentsCount: Math.max(0, (Number(reel.commentsCount) || 1) - 1) }
             : reel
         )));
-        setCommentText((currentText) => currentText || text);
+        if (selectedReelIdRef.current === reelId) setCommentText((currentText) => currentText || text);
         Alert.alert('Comment not saved', error.message || 'Please try again.');
       } finally {
+        commentPostingRef.current = false;
         setCommentPosting(false);
       }
     })();
@@ -1730,6 +2054,7 @@ export default function LeelaReelsScreen({
   };
 
   const handleReportReel = (reel) => {
+    if (!reel?.id || reportSubmittingRef.current) return;
     if (!currentUser?.id) {
       Alert.alert('Sign in required', 'Please sign in again to report a reel.');
       return;
@@ -1742,11 +2067,13 @@ export default function LeelaReelsScreen({
   };
 
   const submitReelReport = async (reason) => {
-    if (!reelToReport || reportSubmitting) return;
+    if (!reelToReport || reportSubmittingRef.current) return;
+    const reportedReel = reelToReport;
+    reportSubmittingRef.current = true;
     setReportSubmitting(true);
     try {
       const response = await fetch(
-        `${getBaseUrl(serverHost)}/api/reels/${reelToReport.id}/report`,
+        `${getBaseUrl(serverHost)}/api/reels/${encodeURIComponent(reportedReel.id)}/report`,
         {
           method: 'POST',
           headers: {
@@ -1765,6 +2092,7 @@ export default function LeelaReelsScreen({
     } catch (error) {
       Alert.alert('Report not sent', error.message || 'Please try again.');
     } finally {
+      reportSubmittingRef.current = false;
       setReportSubmitting(false);
     }
   };
@@ -1892,15 +2220,27 @@ export default function LeelaReelsScreen({
       if (uploadResult && uploadResult.success) {
         setUploadProgress(100);
         setStoryEditorVisible(false);
-        // Fetch all reels from server to display permanently
-        await fetchReels({ waitForServer: false });
+        const createdReel = uploadResult.data;
+        if (createdReel?.id) {
+          applyReels((prev) => (
+            prev.some((reel) => reel.id === createdReel.id)
+              ? prev.map((reel) => (reel.id === createdReel.id ? { ...reel, ...createdReel } : reel))
+              : [createdReel, ...prev]
+          ));
+          activeReelIdRef.current = String(createdReel.id);
+          shouldRestoreReelPositionRef.current = true;
+          setActiveReelIndex(0);
+          reelsListRef.current?.scrollToOffset({ offset: 0, animated: false });
+        }
         setSelectedVideoUri(null);
         if (isTabActiveRef.current) setPublishSuccessVisible(true);
+        void fetchReels({ waitForServer: false, force: true });
       } else {
         throw new Error(uploadResult?.message || 'Server rejected upload');
       }
     } catch (err) {
       console.log('Upload error:', err);
+      setSelectedVideoUri(null);
       if (stagedAudioId) {
         try {
           const cleanupResponse = await fetch(
@@ -2045,13 +2385,27 @@ export default function LeelaReelsScreen({
           onRefresh={handleRefresh}
           refreshing={refreshing}
           onEndReached={() => {
-            if (hasMoreReels && !loadingMoreReels && reelPageCursor) {
+            if (hasMoreReels && !appendReelsFailed && !loadingMoreReels && reelPageCursor) {
               fetchReels({ waitForServer: false, cursor: reelPageCursor, append: true });
             }
           }}
           onEndReachedThreshold={0.6}
           ListFooterComponent={loadingMoreReels ? (
             <ActivityIndicator style={{ paddingVertical: 18 }} color="#f472b6" />
+          ) : appendReelsFailed ? (
+            <View style={styles.appendReelsRetryWrap}>
+              <TouchableOpacity
+                style={styles.appendReelsRetryButton}
+                onPress={() => {
+                  if (!loadingMoreReels && reelPageCursor) {
+                    fetchReels({ waitForServer: false, cursor: reelPageCursor, append: true });
+                  }
+                }}
+              >
+                <Ionicons name="refresh" size={16} color="#f9a8d4" style={{ marginRight: 6 }} />
+                <Text style={styles.appendReelsRetryText}>Could not load more reels. Tap to retry</Text>
+              </TouchableOpacity>
+            </View>
           ) : null}
           initialNumToRender={1}
           maxToRenderPerBatch={1}
@@ -2062,13 +2416,22 @@ export default function LeelaReelsScreen({
             <ReelItem
               item={item}
               isActive={index === activeReelIndex}
-              isTabActive={isTabActive && !pickerModalVisible && !storyEditorVisible}
+              isTabActive={
+                isTabActive &&
+                !pickerModalVisible &&
+                !storyEditorVisible &&
+                !commentsModalVisible &&
+                !reelToReport &&
+                !publishSuccessVisible
+              }
               isMuted={isMuted}
               height={reelHeight}
               onLike={handleLike}
               onOpenComments={handleOpenComments}
               onShare={handleShare}
               onReport={handleReportReel}
+              onVideoError={handleVideoError}
+              onViewed={handleRecordReelView}
             />
           )}
         />
@@ -2079,7 +2442,7 @@ export default function LeelaReelsScreen({
         visible={commentsModalVisible}
         transparent={true}
         animationType="slide"
-        onRequestClose={() => setCommentsModalVisible(false)}
+        onRequestClose={closeCommentsModal}
       >
         <KeyboardAvoidingView
           style={styles.commentsBackdrop}
@@ -2091,7 +2454,7 @@ export default function LeelaReelsScreen({
 
             <View style={styles.commentsHeader}>
               <Text style={styles.commentsTitle}>Comments</Text>
-              <TouchableOpacity onPress={() => setCommentsModalVisible(false)}>
+              <TouchableOpacity onPress={closeCommentsModal}>
                 <Ionicons name="close" size={24} color="#94a3b8" />
               </TouchableOpacity>
             </View>
@@ -2105,6 +2468,23 @@ export default function LeelaReelsScreen({
               keyboardShouldPersistTaps="handled"
               onEndReached={handleLoadMoreComments}
               onEndReachedThreshold={0.4}
+              onScrollToIndexFailed={(info) => {
+                commentsListRef.current?.scrollToOffset({
+                  offset: Math.max(0, info.averageItemLength * info.index),
+                  animated: true
+                });
+                setTimeout(() => {
+                  try {
+                    commentsListRef.current?.scrollToIndex({
+                      index: info.index,
+                      animated: true,
+                      viewPosition: 0.2
+                    });
+                  } catch (scrollError) {
+                    console.warn('[Comments] Could not finish scrolling to the comment:', scrollError.message);
+                  }
+                }, 150);
+              }}
               ListFooterComponent={loadingComments ? (
                 <ActivityIndicator style={{ paddingVertical: 14 }} color="#f472b6" />
               ) : hasMoreComments ? (
@@ -2136,15 +2516,7 @@ export default function LeelaReelsScreen({
                     <Text style={styles.commentContent}>{item.text}</Text>
                     <View style={styles.commentActions}>
                       <TouchableOpacity
-                        onPress={() => {
-                          setReplyingTo({ id: item.id, user: item.user });
-                          setExpandedComments((prev) => ({ ...prev, [item.id]: true }));
-                          if (!repliesByComment[item.id]) {
-                            loadCommentsPage(selectedReel.id, { parentCommentId: item.id }).catch((error) => {
-                              console.warn('[Comments] Could not load replies:', error.message);
-                            });
-                          }
-                        }}
+                        onPress={() => handleStartReply(item)}
                         disabled={item.pending}
                       >
                         <Text style={styles.replyActionText}>Reply</Text>
@@ -2235,7 +2607,9 @@ export default function LeelaReelsScreen({
         visible={Boolean(reelToReport)}
         transparent
         animationType="slide"
-        onRequestClose={() => !reportSubmitting && setReelToReport(null)}
+        onRequestClose={() => {
+          if (!reportSubmittingRef.current) setReelToReport(null);
+        }}
       >
         <View style={styles.commentsBackdrop}>
           <View style={styles.reportSheet}>
@@ -3208,5 +3582,24 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     borderWidth: 1,
     borderColor: 'rgba(255,255,255,0.5)'
+  },
+  appendReelsRetryWrap: {
+    paddingVertical: 18,
+    alignItems: 'center'
+  },
+  appendReelsRetryButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 18,
+    backgroundColor: 'rgba(244, 114, 182, 0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(244, 114, 182, 0.4)'
+  },
+  appendReelsRetryText: {
+    color: '#f9a8d4',
+    fontSize: 12,
+    fontWeight: '700'
   }
 });

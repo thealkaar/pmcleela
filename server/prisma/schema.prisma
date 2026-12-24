@@ -17,6 +17,7 @@ model PmcUser {
   phone         String?
   data          Json    @db.JsonB
   reelLikes     PmcReelLike[]
+  reelViews     PmcReelView[]
   reelReports   PmcReelReport[]
   pushTokens    PmcPushToken[]
   reelComments  PmcReelComment[]
@@ -57,6 +58,7 @@ model PmcReel {
   createdAt DateTime @map("created_at") @db.Timestamptz(6)
   data      Json     @db.JsonB
   likes     PmcReelLike[]
+  views     PmcReelView[]
   comments  PmcReelComment[]
   reports   PmcReelReport[]
 
@@ -75,6 +77,18 @@ model PmcReelLike {
   @@id([reelId, userId])
   @@index([userId], map: "pmc_reel_likes_user_id_idx")
   @@map("pmc_reel_likes")
+}
+
+model PmcReelView {
+  reelId    String   @map("reel_id")
+  userId    String   @map("user_id")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  reel      PmcReel  @relation(fields: [reelId], references: [id], onDelete: Cascade)
+  user      PmcUser  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([reelId, userId])
+  @@index([userId], map: "pmc_reel_views_user_id_idx")
+  @@map("pmc_reel_views")
 }
 
 model PmcReelComment {

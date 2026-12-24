@@ -76,6 +76,32 @@ npx expo start
 
 For production builds, use the EAS `preview` profile and set `EXPO_PUBLIC_API_URL` in its EAS **preview** environment to the deployed HTTPS API URL. It is a public build-time setting, not a secret. If it is unset, the app retains the Render URL as a compatibility fallback.
 
+### Build and distribute the iOS app with TestFlight
+
+iOS devices cannot install Android APK files. PMC Leela's iOS build is an `.ipa`
+that must be uploaded to App Store Connect and distributed through TestFlight.
+This requires an Apple Developer Program membership and an App Store Connect app
+record using the configured bundle identifier `com.pmcleela.app`.
+
+From the `mobile` directory, sign in to EAS and build the store-distribution app:
+
+```powershell
+npx eas-cli@latest login
+npx eas-cli@latest build --platform ios --profile testflight
+```
+
+On the first build, EAS prompts you to configure Apple signing credentials. After
+the build completes, upload it to App Store Connect:
+
+```powershell
+npx eas-cli@latest submit --platform ios --latest
+```
+
+Once Apple finishes processing the build, add testers and share the TestFlight
+invitation from App Store Connect. Increase `ios.buildNumber` in `mobile/app.json`
+for each subsequent TestFlight upload; the project currently manages build
+numbers locally.
+
 ## Deploy the Backend on Oracle Cloud Free Tier
 
 The server can run on an Oracle Cloud Always Free eligible Ubuntu VM, with Nginx

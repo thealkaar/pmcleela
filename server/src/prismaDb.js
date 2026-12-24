@@ -132,7 +132,10 @@ class PrismaDB {
 
   async getUsers() {
     const users = await this.client.pmcUser.findMany({ orderBy: { email: 'asc' } });
-    return users.map(({ data }) => data);
+    return users.map(({ data, phone }) => ({
+      ...data,
+      phone: data.phone || phone || null
+    }));
   }
 
   async registerVerifiedUser({
@@ -140,6 +143,7 @@ class PrismaDB {
     password,
     gender,
     hostel,
+    phone,
     anonymousName,
     academicYear
   }) {
@@ -159,6 +163,7 @@ class PrismaDB {
     }
 
     const userId = `usr_${uuidv4().slice(0, 8)}`;
+    const cleanPhone = typeof phone === 'string' ? phone.trim().slice(0, 30) : '';
     const newUser = {
       id: userId,
       email: validation.email,
@@ -166,6 +171,7 @@ class PrismaDB {
       gender: gender || 'male',
       academicYear: academicYear || this.getAcademicYearFromScholarNo(validation.scholarNo),
       hostel: hostel || 'Campus Hostel',
+      phone: cleanPhone || null,
       anonymousName: cleanAnonymousName,
       leelaUsername: `Leela_${userId.slice(-8)}`,
       isEmailVerified: true,
@@ -193,6 +199,7 @@ class PrismaDB {
             anonymousName: newUser.anonymousName.toLowerCase(),
             leelaUsername: newUser.leelaUsername.toLowerCase(),
             scholarNo: newUser.scholarNo.toLowerCase(),
+            phone: cleanPhone || null,
             data: { ...newUser, passwordHash }
           }
         });
@@ -509,6 +516,7 @@ class PrismaDB {
       await transaction.pmcUserNotification.deleteMany({
         where: { reelId: { in: reels.map((reel) => reel.id) } }
       });
+      await transaction.pmcAccountDeletionRequest.deleteMany({ where: { userId } });
       await transaction.pmcUser.delete({ where: { id: userId } });
 
       const deletedReelFiles = [];
@@ -520,7 +528,12 @@ class PrismaDB {
           if (filename) deletedReelFiles.push(filename);
         }
       }
-      return { deletedUser: user.data, deletedReelFiles, deletedReelStorageKeys };
+      return {
+        deletedUser: user.data,
+        deletedReelIds: reels.map((reel) => reel.id),
+        deletedReelFiles,
+        deletedReelStorageKeys
+      };
     }, ACCOUNT_DELETION_TRANSACTION_OPTIONS);
   }
 
@@ -597,19 +610,28 @@ class PrismaDB {
   }
 
   async getReels(userId, options = {}) {
-    const { limit, cursor, includeComments = true } = options;
-    const where = cursor ? {
-      OR: [
-        { createdAt: { lt: new Date(cursor.createdAt) } },
-        { createdAt: new Date(cursor.createdAt), id: { lt: cursor.id } }
-      ]
-    } : {};
+    const { limit, cursor, includeComments = true, creatorId = null } = options;
+    const whereConditions = [];
+    if (creatorId) whereConditions.push({ creatorId });
+    if (cursor) {
+      whereConditions.push({
+        OR: [
+          { createdAt: { lt: new Date(cursor.createdAt) } },
+          { createdAt: new Date(cursor.createdAt), id: { lt: cursor.id } }
+        ]
+      });
+    }
+    const where = whereConditions.length === 0
+      ? {}
+      : whereConditions.length === 1
+        ? whereConditions[0]
+        : { AND: whereConditions };
     const reels = await this.client.pmcReel.findMany({
       where,
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       ...(Number.isInteger(limit) ? { take: limit + 1 } : {}),
       include: {
-        _count: { select: { likes: true, comments: true } },
+        _count: { select: { likes: true, comments: true, views: true } },
         likes: userId ? { where: { userId }, select: { userId: true } } : false,
         ...(includeComments ? { comments: { orderBy: { createdAt: 'desc' } } } : {})
       }
@@ -619,6 +641,7 @@ class PrismaDB {
     const data = page.map(({ data, _count, likes, comments }) => ({
       ...data,
       likesCount: _count.likes,
+      viewsCount: _count.views,
       commentsCount: _count.comments,
       isLiked: (likes || []).length > 0,
       comments: includeComments ? comments.map((comment) => ({
@@ -645,7 +668,7 @@ class PrismaDB {
     const reel = await this.client.pmcReel.findUnique({
       where: { id: reelId },
       include: {
-        _count: { select: { likes: true, comments: true } },
+        _count: { select: { likes: true, comments: true, views: true } },
         likes: userId ? { where: { userId }, select: { userId: true } } : false
       }
     });
@@ -653,6 +676,7 @@ class PrismaDB {
     return {
       ...reel.data,
       likesCount: reel._count.likes,
+      viewsCount: reel._count.views,
       commentsCount: reel._count.comments,
       isLiked: (reel.likes || []).length > 0,
       comments: []
@@ -778,7 +802,10 @@ class PrismaDB {
     tags,
     trimStart,
     trimEnd,
-    cropMode
+    cropMode,
+    audioMode,
+    audioStart,
+    muteOriginalAudio
   }) {
     const newReel = {
       id: `reel_${Date.now()}_${uuidv4().slice(0, 6)}`,
@@ -792,9 +819,13 @@ class PrismaDB {
       trimEnd: Number(trimEnd) || 0,
       cropMode: cropMode || '9:16',
       likesCount: 0,
+      viewsCount: 0,
       commentsCount: 0,
       isLiked: false,
       audioTitle: audioTitle || 'Original Audio',
+      audioMode: audioMode || 'original',
+      audioStart: Number(audioStart) || 0,
+      muteOriginalAudio: Boolean(muteOriginalAudio),
       tags: tags || ['#PMC', '#MANIT', '#Leela'],
       comments: [],
       createdAt: new Date().toISOString()
@@ -830,6 +861,27 @@ class PrismaDB {
       const likesCount = await transaction.pmcReelLike.count({ where: { reelId } });
       return { isLiked: !existing, likesCount };
     });
+  }
+
+  async recordReelView(reelId, userId) {
+    if (!reelId || !userId) return null;
+    try {
+      await this.client.pmcReelView.create({ data: { reelId, userId } });
+      const viewsCount = await this.client.pmcReelView.count({ where: { reelId } });
+      return { counted: true, viewsCount };
+    } catch (error) {
+      if (error.code === 'P2002') {
+        const reel = await this.client.pmcReel.findUnique({
+          where: { id: reelId },
+          select: { id: true }
+        });
+        if (!reel) return null;
+        const viewsCount = await this.client.pmcReelView.count({ where: { reelId } });
+        return { counted: false, viewsCount };
+      }
+      if (error.code === 'P2003' || error.code === 'P2025') return null;
+      throw error;
+    }
   }
 
   async addComment(reelId, user, text, userYear, authorId, parentCommentId = null) {

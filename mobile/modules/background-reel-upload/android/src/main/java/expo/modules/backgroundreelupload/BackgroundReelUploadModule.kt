@@ -68,7 +68,9 @@ class BackgroundReelUploadModule : Module() {
 
     AsyncFunction("clearUploadState") {
       val context = appContext.reactContext ?: throw IllegalStateException("App context is unavailable.")
-      context.getSharedPreferences(ReelUploadService.PREFERENCES, 0).edit().clear().apply()
+      val preferences = context.getSharedPreferences(ReelUploadService.PREFERENCES, 0)
+      ReelUploadService.cancelUpload(preferences.getString("uploadId", null))
+      preferences.edit().clear().apply()
       null
     }
   }

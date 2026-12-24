@@ -294,7 +294,7 @@ class LocalDB {
     return user;
   }
 
-  registerVerifiedUser({ email, password, gender, hostel, anonymousName, academicYear }) {
+  registerVerifiedUser({ email, password, gender, hostel, phone, anonymousName, academicYear }) {
     const validation = this.validateManitEmail(email);
     if (!validation.valid) {
       throw new Error(validation.message);
@@ -334,6 +334,7 @@ class LocalDB {
         throw new Error('Could not save your verified student identity. Please try again.');
       }
     }
+    const cleanPhone = typeof phone === 'string' ? phone.trim().slice(0, 30) : '';
     const newUser = {
       id: userId,
       email: validation.email,
@@ -342,6 +343,7 @@ class LocalDB {
       gender: gender || 'male',
       academicYear: calculatedYear,
       hostel: hostel || 'Campus Hostel',
+      phone: cleanPhone || null,
       anonymousName: cleanAnonymousName,
       leelaUsername: `Leela_${userId.slice(-8)}`,
       isEmailVerified: true,
@@ -595,6 +597,10 @@ class LocalDB {
         for (const comment of reel.comments || []) {
           if (comment.authorId === userId) comment.authorId = null;
         }
+        if (Array.isArray(reel.viewedBy)) {
+          reel.viewedBy = reel.viewedBy.filter(viewerId => viewerId !== userId);
+          reel.viewsCount = reel.viewedBy.length;
+        }
         remainingReels.push(reel);
       }
     }
@@ -603,12 +609,22 @@ class LocalDB {
     this.userNotifications = this.userNotifications.filter(
       (notification) => notification.userId !== userId && !deletedReelIds.has(notification.reelId)
     );
+    this.accountDeletionRequests = this.accountDeletionRequests.filter(
+      (request) => request.userId !== userId
+    );
+    writeJson(ACCOUNT_DELETION_REQUESTS_FILE, this.accountDeletionRequests);
 
-    return { deletedUser, deletedReelFiles, deletedReelStorageKeys };
+    return {
+      deletedUser,
+      deletedReelIds: [...deletedReelIds],
+      deletedReelFiles,
+      deletedReelStorageKeys
+    };
   }
 
   // --- REELS METHODS ---
   getReels(userId, options = {}) {
+    const { creatorId = null, includeComments = true } = options;
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const startOfYesterday = startOfToday - 24 * 60 * 60 * 1000;
@@ -620,10 +636,13 @@ class LocalDB {
     const olderReels = [];
 
     this.reels.forEach(reel => {
+      if (creatorId && reel.creatorId !== creatorId) return;
       const creator = this.users.find(user => user.id === reel.creatorId);
       if (creator?.leelaUsername) reel.creatorName = creator.leelaUsername;
       const likedBy = Array.isArray(reel.likedBy) ? reel.likedBy : [];
+      const viewedBy = Array.isArray(reel.viewedBy) ? reel.viewedBy : [];
       reel.likesCount = likedBy.length;
+      reel.viewsCount = viewedBy.length;
       reel.isLiked = Boolean(userId && likedBy.includes(userId));
       const reelTime = new Date(reel.createdAt || Date.now()).getTime();
       if (reelTime >= startOfToday) {
@@ -650,7 +669,7 @@ class LocalDB {
       ...sortBucket(yesterdayReels),
       ...sortBucket(dayBeforeReels),
       ...sortBucket(olderReels)
-    ].map(({ likedBy, ...reel }) => reel);
+    ].map(({ likedBy, viewedBy, ...reel }) => reel);
     if (!Number.isInteger(options.limit)) return reels;
 
     const filteredReels = options.cursor
@@ -665,7 +684,10 @@ class LocalDB {
     const hasMore = filteredReels.length > options.limit;
     const lastReel = data[data.length - 1];
     return {
-      data: data.map((reel) => ({ ...reel, comments: [] })),
+      data: data.map((reel) => ({
+        ...reel,
+        comments: includeComments === false ? [] : (reel.comments || [])
+      })),
       hasMore,
       nextCursor: hasMore && lastReel
         ? { id: lastReel.id, createdAt: lastReel.createdAt }
@@ -673,7 +695,22 @@ class LocalDB {
     };
   }
 
-  addReel({ creatorId, creatorName, creatorYear, caption, videoUrl, videoStorageKey, audioTitle, tags, trimStart, trimEnd, cropMode }) {
+  addReel({
+    creatorId,
+    creatorName,
+    creatorYear,
+    caption,
+    videoUrl,
+    videoStorageKey,
+    audioTitle,
+    tags,
+    trimStart,
+    trimEnd,
+    cropMode,
+    audioMode,
+    audioStart,
+    muteOriginalAudio
+  }) {
     const newReel = {
       id: `reel_${Date.now()}_${uuidv4().slice(0, 6)}`,
       creatorId,
@@ -686,17 +723,22 @@ class LocalDB {
       trimEnd: Number(trimEnd) || 0,
       cropMode: cropMode || '9:16',
       likesCount: 0,
+      viewsCount: 0,
       commentsCount: 0,
       isLiked: false,
       likedBy: [],
+      viewedBy: [],
       audioTitle: audioTitle || 'Original Audio',
+      audioMode: audioMode || 'original',
+      audioStart: Number(audioStart) || 0,
+      muteOriginalAudio: Boolean(muteOriginalAudio),
       tags: tags || ['#PMC', '#MANIT', '#Leela'],
       comments: [],
       createdAt: new Date().toISOString()
     };
     this.reels.unshift(newReel);
     writeJson(REELS_FILE, this.reels);
-    const { likedBy, ...publicReel } = newReel;
+    const { likedBy, viewedBy, ...publicReel } = newReel;
     return publicReel;
   }
 
@@ -721,14 +763,31 @@ class LocalDB {
     const reel = this.reels.find((item) => item.id === reelId);
     if (!reel) return null;
     const likedBy = Array.isArray(reel.likedBy) ? reel.likedBy : [];
-    const { likedBy: _likedBy, ...publicReel } = reel;
+    const viewedBy = Array.isArray(reel.viewedBy) ? reel.viewedBy : [];
+    const { likedBy: _likedBy, viewedBy: _viewedBy, ...publicReel } = reel;
     return {
       ...publicReel,
       likesCount: likedBy.length,
+      viewsCount: viewedBy.length,
       isLiked: Boolean(userId && likedBy.includes(userId)),
       commentsCount: (reel.comments || []).length,
       comments: []
     };
+  }
+
+  recordReelView(reelId, userId) {
+    if (!reelId || !userId) return null;
+    const reel = this.reels.find((item) => item.id === reelId);
+    if (!reel) return null;
+    reel.viewedBy = Array.isArray(reel.viewedBy) ? reel.viewedBy : [];
+    if (reel.viewedBy.includes(userId)) {
+      reel.viewsCount = reel.viewedBy.length;
+      return { counted: false, viewsCount: reel.viewsCount };
+    }
+    reel.viewedBy.push(userId);
+    reel.viewsCount = reel.viewedBy.length;
+    writeJson(REELS_FILE, this.reels);
+    return { counted: true, viewsCount: reel.viewsCount };
   }
 
   getReelComments(reelId, { parentCommentId = null, cursor = null, limit = 20 } = {}) {

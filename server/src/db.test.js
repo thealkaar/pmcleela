@@ -127,6 +127,37 @@ test('reel and comment lists are cursor-paginated and replies notify the parent 
   }
 });
 
+test('reel views are counted once per student and exposed on reels', () => {
+  const originalWriteFileSync = fs.writeFileSync;
+  fs.writeFileSync = () => {};
+  try {
+    const db = createTestDb();
+    const reel = db.addReel({
+      creatorId: 'student-girl',
+      creatorName: 'LeelaGirl',
+      creatorYear: '1st',
+      caption: 'Campus moment',
+      videoUrl: 'https://example.test/reel.mp4'
+    });
+    assert.equal(reel.viewsCount, 0);
+    assert.equal(Object.hasOwn(reel, 'viewedBy'), false);
+
+    assert.deepEqual(db.recordReelView(reel.id, 'student-boy'), { counted: true, viewsCount: 1 });
+    assert.deepEqual(db.recordReelView(reel.id, 'student-boy'), { counted: false, viewsCount: 1 });
+    assert.deepEqual(db.recordReelView(reel.id, 'student-girl'), { counted: true, viewsCount: 2 });
+    assert.equal(db.recordReelView('missing-reel', 'student-boy'), null);
+
+    const withCounts = db.getReelWithCounts(reel.id, 'student-boy');
+    assert.equal(withCounts.viewsCount, 2);
+    assert.equal(Object.hasOwn(withCounts, 'viewedBy'), false);
+    const page = db.getReels('student-boy', { limit: 10 });
+    assert.equal(page.data[0].viewsCount, 2);
+    assert.equal(Object.hasOwn(page.data[0], 'viewedBy'), false);
+  } finally {
+    fs.writeFileSync = originalWriteFileSync;
+  }
+});
+
 test('deleting accounts and reels removes stale reply notifications', () => {
   const originalWriteFileSync = fs.writeFileSync;
   fs.writeFileSync = () => {};

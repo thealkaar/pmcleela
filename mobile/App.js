@@ -63,6 +63,7 @@ function AppContent() {
   const [isInitializing, setIsInitializing] = useState(true);
   const [currentTab, setCurrentTab] = useState('pmc'); // 'pmc' | 'leela' | 'me'
   const [pendingReelId, setPendingReelId] = useState(null);
+  const [leelaRefreshSignal, setLeelaRefreshSignal] = useState(0);
   const [pendingCommentId, setPendingCommentId] = useState(null);
   const [notificationOpenRequest, setNotificationOpenRequest] = useState(0);
   const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
@@ -254,6 +255,14 @@ function AppContent() {
 
   const switchTab = transitionToTab;
 
+  const handleLeelaTabPress = () => {
+    if (currentTabRef.current === 'leela') {
+      setLeelaRefreshSignal((current) => current + 1);
+      return;
+    }
+    switchTab('leela');
+  };
+
   React.useEffect(() => {
     interfaceTransitionOpacity.setValue(0);
     const transition = Animated.timing(interfaceTransitionOpacity, {
@@ -322,7 +331,7 @@ function AppContent() {
       }
       if (permission.status !== 'granted') {
         setPushRegistrationStatus('permission-denied');
-        setPushRegistrationError('Allow PMC Leela notifications in Android settings to receive reel and broadcast alerts.');
+        setPushRegistrationError('Allow PMC Leela notifications in your device settings to receive reel and broadcast alerts.');
         return;
       }
 
@@ -527,6 +536,7 @@ function AppContent() {
             currentUser={currentUser}
             authToken={authToken}
             isTabActive={currentTab === 'leela'}
+            refreshSignal={leelaRefreshSignal}
             reelIdToOpen={pendingReelId}
             commentIdToOpen={pendingCommentId}
             onReelOpened={handleReelOpened}
@@ -586,7 +596,7 @@ function AppContent() {
         {/* Tab 2: Leela */}
         <TouchableOpacity
           style={styles.tabItem}
-          onPress={() => switchTab('leela')}
+          onPress={handleLeelaTabPress}
           activeOpacity={0.75}
         >
           <View style={styles.tabIconContainer}>

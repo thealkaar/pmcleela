@@ -15,7 +15,8 @@ import {
   Modal,
   Animated,
   Easing,
-  Dimensions
+  Dimensions,
+  PanResponder
 } from 'react-native';
 import io from 'socket.io-client';
 import * as ImagePicker from 'expo-image-picker';
@@ -32,16 +33,6 @@ const WAITING_STATUSES = [
   'Connecting your anonymous soulmate...'
 ];
 
-const formatYearShort = (val) => {
-  if (!val) return '1st';
-  const str = String(val).toLowerCase();
-  if (str.includes('1')) return '1st';
-  if (str.includes('2')) return '2nd';
-  if (str.includes('3')) return '3rd';
-  if (str.includes('4')) return '4th';
-  return val;
-};
-
 function OfflineEmoji({ gender }) {
   const accent = gender === 'female' ? '#f472b6' : '#60a5fa';
   return (
@@ -55,20 +46,69 @@ function OfflineEmoji({ gender }) {
   );
 }
 
+function ReplySwipeRow({ enabled, onReply, children }) {
+  const [translateX] = useState(() => new Animated.Value(0));
+  const [latest] = useState(() => ({ enabled, onReply }));
+
+  useEffect(() => {
+    latest.current = { enabled, onReply };
+  }, [enabled, onReply]);
+
+  const [responder] = useState(() => PanResponder.create({
+    onMoveShouldSetPanResponder: (_, gesture) => (
+      latest.current.enabled &&
+      gesture.dx > 12 &&
+      Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.2
+    ),
+    onPanResponderMove: (_, gesture) => {
+      if (gesture.dx > 0) translateX.setValue(Math.min(gesture.dx, 72));
+    },
+    onPanResponderRelease: (_, gesture) => {
+      if (gesture.dx >= 48) latest.current.onReply?.();
+      Animated.spring(translateX, {
+        toValue: 0,
+        useNativeDriver: true,
+        friction: 8,
+        tension: 80
+      }).start();
+    },
+    onPanResponderTerminate: () => {
+      Animated.spring(translateX, {
+        toValue: 0,
+        useNativeDriver: true,
+        friction: 8,
+        tension: 80
+      }).start();
+    }
+  }));
+
+  return (
+    <View style={styles.swipeRowContainer}>
+      <View style={styles.swipeReplyHint} pointerEvents="none">
+        <Ionicons name="arrow-undo" size={15} color="#f472b6" />
+      </View>
+      <Animated.View
+        {...(enabled ? responder.panHandlers : {})}
+        style={{ transform: [{ translateX }] }}
+      >
+        {children}
+      </Animated.View>
+    </View>
+  );
+}
+
 export default function PmcChatScreen({ serverHost, currentUser, authToken, isKeyboardVisible, onActiveChatChange }) {
   // Session States: 'idle' | 'waiting' | 'chatting' | 'ended'
   const [chatState, setChatState] = useState('idle');
-  const [socket, setSocket] = useState(null);
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState('');
   const [partnerAlias, setPartnerAlias] = useState('');
   const [partnerGender, setPartnerGender] = useState('male'); // 'female' | 'male'
   const [chatBlockedUntil, setChatBlockedUntil] = useState(null);
   const [isReportingUser, setIsReportingUser] = useState(false);
-  const [partnerAcademicYear, setPartnerAcademicYear] = useState('');
   const [myAlias, setMyAlias] = useState('');
-  const [myAcademicYear, setMyAcademicYear] = useState('');
   const [isPartnerTyping, setIsPartnerTyping] = useState(false);
+  const [replyingTo, setReplyingTo] = useState(null);
   const [onlineCount, setOnlineCount] = useState(0);
   const [fullImageModal, setFullImageModal] = useState(null);
   const [waitingStatusIndex, setWaitingStatusIndex] = useState(0);
@@ -81,6 +121,13 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
   const typingTimeoutRef = useRef(null);
   const reportEndingChatRef = useRef(false);
   const blockWarningShownRef = useRef(false);
+  const socketRef = useRef(null);
+  const chatStateRef = useRef('idle');
+  const searchIntentRef = useRef(false);
+
+  useEffect(() => {
+    chatStateRef.current = chatState;
+  }, [chatState]);
 
   // Radar & Heart Pulse Animation for Waiting screen
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -270,6 +317,27 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
     }
   }, [chatState, partnerAlias]);
 
+  const wipeAndEndChat = (notice, options = {}) => {
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    if (!options.keepSearchIntent) searchIntentRef.current = false;
+    reportEndingChatRef.current = false;
+    setMessages([]);
+    setPartnerAlias('');
+    setMyAlias('');
+    setIsPartnerTyping(false);
+    setReplyingTo(null);
+    setFullImageModal(null);
+    setInputText('');
+    chatStateRef.current = 'idle';
+    setChatState('idle');
+    if (notice) {
+      Alert.alert('Session Ended', notice);
+    }
+  };
+
   // Socket initialization
   useEffect(() => {
     const socketUrl = getSocketUrl(serverHost);
@@ -279,17 +347,45 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
       timeout: 10000,
       auth: { token: authToken }
     });
+    socketRef.current = s;
+
+    const clearTypingTimer = () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+    };
 
     s.on('online_stats', (stats) => {
       setOnlineCount(Number.isFinite(stats?.totalConnected) ? stats.totalConnected : 0);
     });
 
+    s.on('connect', () => {
+      if (!searchIntentRef.current) return;
+      setReplyingTo(null);
+      setFullImageModal(null);
+      s.emit('search_partner', {
+        gender: currentUser?.gender || 'male',
+        preferredAlias: currentUser?.anonymousName
+      });
+      chatStateRef.current = 'waiting';
+      setChatState('waiting');
+    });
+
     s.on('disconnect', () => {
+      clearTypingTimer();
       setIsSearchingAnonymous(false);
+      if (chatStateRef.current === 'chatting') {
+        wipeAndEndChat('Connection lost. This chat was closed.');
+      } else if (chatStateRef.current === 'waiting') {
+        chatStateRef.current = 'idle';
+        setChatState('idle');
+      }
     });
 
     s.on('waiting', () => {
       setIsSearchingAnonymous(false);
+      chatStateRef.current = 'waiting';
       setChatState('waiting');
     });
 
@@ -301,21 +397,26 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
     s.on('matched', (data) => {
       if (!data?.partnerAlias || !data?.roomId) {
         console.error('[PMC] Received an incomplete match payload:', data);
+        searchIntentRef.current = false;
         Alert.alert('Could not open chat', 'The match could not be loaded. Please try connecting again.');
+        chatStateRef.current = 'idle';
         setChatState('idle');
         return;
       }
+      clearTypingTimer();
+      searchIntentRef.current = false;
       setMessages([]);
+      setReplyingTo(null);
+      setFullImageModal(null);
       setIsAnonymousSearchModalVisible(false);
       setIsSearchingAnonymous(false);
       setAnonymousSearchFeedback(null);
       setPartnerAlias(data.partnerAlias);
       setPartnerGender(data.partnerGender === 'female' ? 'female' : 'male');
-      setPartnerAcademicYear(data.partnerAcademicYear || '');
       setMyAlias(data.yourAlias);
-      setMyAcademicYear(data.yourAcademicYear || currentUser?.academicYear || 'Student');
       setIsPartnerTyping(false);
       flatListRef.current?.scrollToOffset({ offset: 0, animated: false });
+      chatStateRef.current = 'chatting';
       setChatState('chatting');
       console.log('[PMC] Chat opened with', data.partnerAlias);
     });
@@ -323,33 +424,39 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
     s.on('partner_alias_updated', (data) => {
       if (typeof data?.alias !== 'string' || !data.alias) return;
       setPartnerAlias(data.alias);
-      setPartnerAcademicYear(data.academicYear || '');
       setMessages((prev) => prev.map((message) => (
         message.isMe
           ? message
           : {
             ...message,
-            senderAlias: data.alias,
-            senderAcademicYear: data.academicYear || message.senderAcademicYear
+            senderAlias: data.alias
           }
       )));
     });
 
     s.on('own_alias_updated', (data) => {
-      if (typeof data?.alias === 'string' && data.alias) setMyAlias(data.alias);
+      if (typeof data?.alias !== 'string' || !data.alias) return;
+      setMyAlias(data.alias);
+      setMessages((prev) => prev.map((message) => (
+        message.isMe
+          ? { ...message, senderAlias: data.alias }
+          : message
+      )));
     });
 
     s.on('receive_message', (msg) => {
+      if (chatStateRef.current !== 'chatting' || !msg) return;
       setMessages((prev) => [...prev, msg]);
       setIsPartnerTyping(false);
     });
 
-    s.on('partner_typing', ({ isTyping }) => {
-      setIsPartnerTyping(isTyping);
+    s.on('partner_typing', (payload) => {
+      if (chatStateRef.current !== 'chatting') return;
+      setIsPartnerTyping(Boolean(payload?.isTyping));
     });
 
-    s.on('error_message', ({ message }) => {
-      Alert.alert('Chat unavailable', message || 'Please try again.');
+    s.on('error_message', (payload) => {
+      Alert.alert('Chat unavailable', payload?.message || 'Please try again.');
     });
 
     s.on('partner_disconnected', (data) => {
@@ -358,19 +465,23 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
         wipeAndEndChat();
         return;
       }
-      wipeAndEndChat(data.reason || 'Stranger left the chauraha.');
+      wipeAndEndChat(data?.reason || 'Stranger left the chauraha.');
     });
 
     s.on('chat_access_blocked', (data) => {
       const message = data?.message || 'You have been blocked for two days because a girl reported you.';
+      clearTypingTimer();
+      searchIntentRef.current = false;
+      reportEndingChatRef.current = false;
       setIsSearchingAnonymous(false);
       setChatBlockedUntil(data?.blockedUntil || null);
       setMessages([]);
       setPartnerAlias('');
-      setPartnerAcademicYear('');
       setMyAlias('');
-      setMyAcademicYear('');
       setIsPartnerTyping(false);
+      setReplyingTo(null);
+      setFullImageModal(null);
+      chatStateRef.current = 'idle';
       setChatState('idle');
       Alert.alert('PMC chat blocked', message);
     });
@@ -379,31 +490,18 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
       if (!error?.message?.includes('blocked for two days') || blockWarningShownRef.current) return;
       blockWarningShownRef.current = true;
       setChatBlockedUntil(error.data?.blockedUntil || null);
+      chatStateRef.current = 'idle';
       setChatState('idle');
       Alert.alert('PMC chat blocked', error.message);
     });
 
-    setSocket(s);
-
     return () => {
-      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      clearTypingTimer();
+      if (socketRef.current === s) socketRef.current = null;
       s.removeAllListeners();
       s.disconnect();
     };
   }, [serverHost, currentUser?.id, authToken]);
-
-  const wipeAndEndChat = (notice) => {
-    setMessages([]);
-    setPartnerAlias('');
-    setPartnerAcademicYear('');
-    setMyAlias('');
-    setMyAcademicYear('');
-    setIsPartnerTyping(false);
-    setChatState('idle');
-    if (notice) {
-      Alert.alert('Session Ended', notice);
-    }
-  };
 
   const startSearch = () => {
     const blockedUntil = Date.parse(chatBlockedUntil || '');
@@ -412,17 +510,21 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
       return;
     }
     if (chatBlockedUntil) setChatBlockedUntil(null);
-    if (!socket?.connected) {
+    const s = socketRef.current;
+    if (!s?.connected) {
       Alert.alert('Connection unavailable', 'Could not connect to the chat server. Please try again.');
       return;
     }
+    searchIntentRef.current = true;
     setMessages([]);
+    setReplyingTo(null);
+    setFullImageModal(null);
     setAnonymousSearchFeedback(null);
-    socket.emit('search_partner', {
+    s.emit('search_partner', {
       gender: currentUser?.gender || 'male',
-      preferredAlias: currentUser?.anonymousName,
-      academicYear: currentUser?.academicYear || 'Student'
+      preferredAlias: currentUser?.anonymousName
     });
+    chatStateRef.current = 'waiting';
     setChatState('waiting');
   };
 
@@ -437,32 +539,37 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
       setAnonymousSearchFeedback({ status: 'invalid' });
       return;
     }
-    if (!socket?.connected) {
+    const s = socketRef.current;
+    if (!s?.connected) {
       setAnonymousSearchFeedback({ status: 'error' });
       return;
     }
 
+    searchIntentRef.current = false;
     setIsSearchingAnonymous(true);
     setAnonymousSearchFeedback(null);
-    socket.emit('search_anonymous_user', { anonymousName: name });
+    s.emit('search_anonymous_user', { anonymousName: name });
   };
 
   const handleNext = () => {
-    if (!socket?.connected) {
+    const s = socketRef.current;
+    if (!s?.connected) {
       Alert.alert('Connection unavailable', 'Could not connect to the chat server. Please try again.');
       return;
     }
+    searchIntentRef.current = true;
     setMessages([]);
     setPartnerAlias('');
-    setPartnerAcademicYear('');
     setMyAlias('');
-    setMyAcademicYear('');
     setIsPartnerTyping(false);
-    socket.emit('next_partner', {
+    setReplyingTo(null);
+    setFullImageModal(null);
+    setInputText('');
+    s.emit('next_partner', {
       gender: currentUser?.gender || 'male',
-      preferredAlias: currentUser?.anonymousName,
-      academicYear: currentUser?.academicYear || 'Student'
+      preferredAlias: currentUser?.anonymousName
     });
+    chatStateRef.current = 'waiting';
     setChatState('waiting');
   };
 
@@ -476,9 +583,8 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
           text: 'Burn & End',
           style: 'destructive',
           onPress: () => {
-            if (socket) {
-              socket.emit('leave_chat');
-            }
+            searchIntentRef.current = false;
+            socketRef.current?.emit('leave_chat');
             wipeAndEndChat();
           }
         }
@@ -487,7 +593,8 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
   };
 
   const handleReportPartner = () => {
-    if (!socket?.connected || isReportingUser) {
+    const s = socketRef.current;
+    if (!s?.connected || isReportingUser) {
       Alert.alert('Report unavailable', 'Please wait for the chat connection and try again.');
       return;
     }
@@ -502,8 +609,13 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
           onPress: () => {
             setIsReportingUser(true);
             reportEndingChatRef.current = true;
-            socket.emit('report_user', {}, (result) => {
+            s.timeout(8000).emit('report_user', {}, (timeoutError, result) => {
               setIsReportingUser(false);
+              if (timeoutError) {
+                reportEndingChatRef.current = false;
+                Alert.alert('Report not submitted', 'The request timed out. Please check your connection and try again.');
+                return;
+              }
               if (!result?.success) {
                 reportEndingChatRef.current = false;
                 Alert.alert('Report not submitted', result?.message || 'Please try again.');
@@ -517,27 +629,57 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
     );
   };
 
+  const startReply = (message) => {
+    if (!message?.id) return;
+    const preview = message.type === 'image'
+      ? 'Photo'
+      : String(message.text || '').trim().slice(0, 160);
+    const senderAlias = message.senderAlias
+      || (message.isMe ? (myAlias || currentUser?.anonymousName || 'You') : (partnerAlias || 'Student'));
+    setReplyingTo({
+      id: message.id,
+      senderAlias,
+      preview: preview || 'Message'
+    });
+  };
+
   const handleSendText = () => {
     const trimmed = inputText.trim();
-    if (!trimmed || !socket) return;
+    const s = socketRef.current;
+    if (!trimmed || !s?.connected || chatStateRef.current !== 'chatting') return;
 
+    const replySnapshot = replyingTo;
     const myMessage = {
       id: `msg_${Date.now()}_${Math.random()}`,
       type: 'text',
       text: trimmed,
-      senderAlias: myAlias,
+      senderAlias: myAlias || currentUser?.anonymousName || 'You',
       isMe: true,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     };
+    if (replySnapshot) myMessage.replyTo = replySnapshot;
 
     setMessages((prev) => [...prev, myMessage]);
-    socket.emit('send_message', { text: trimmed });
+    s.emit('send_message', {
+      text: trimmed,
+      ...(replySnapshot ? { replyTo: replySnapshot } : {})
+    });
     setInputText('');
-    socket.emit('typing_status', { isTyping: false });
+    setReplyingTo(null);
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
+    }
+    s.emit('typing_status', { isTyping: false });
   };
 
   const handlePickImage = async () => {
     try {
+      const s = socketRef.current;
+      if (!s?.connected || chatStateRef.current !== 'chatting') {
+        Alert.alert('Chat unavailable', 'Wait for the chat to reconnect before sending photos.');
+        return;
+      }
       const permissionResult = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!permissionResult.granted) {
         Alert.alert('Permission Denied', 'Permission to access gallery is required to send photos.');
@@ -547,26 +689,38 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: true,
-        quality: 0.6,
+        quality: 0.4,
         base64: true
       });
 
       if (!result.canceled && result.assets && result.assets[0]) {
         const base64Image = `data:image/jpeg;base64,${result.assets[0].base64}`;
+        if (base64Image.length > 4.5 * 1024 * 1024) {
+          Alert.alert('Photo too large', 'Choose a smaller photo (under about 3 MB) and try again.');
+          return;
+        }
+        if (!s.connected || chatStateRef.current !== 'chatting') {
+          Alert.alert('Chat unavailable', 'The chat connection was lost. Please reconnect and try again.');
+          return;
+        }
 
+        const replySnapshot = replyingTo ? { ...replyingTo, preview: 'Photo' } : null;
         const myMessage = {
           id: `img_${Date.now()}_${Math.random()}`,
           type: 'image',
           image: base64Image,
-          senderAlias: myAlias,
+          senderAlias: myAlias || currentUser?.anonymousName || 'You',
           isMe: true,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         };
+        if (replySnapshot) myMessage.replyTo = replySnapshot;
 
         setMessages((prev) => [...prev, myMessage]);
-        if (socket) {
-          socket.emit('send_image', { image: base64Image });
-        }
+        setReplyingTo(null);
+        s.emit('send_image', {
+          image: base64Image,
+          ...(replySnapshot ? { replyTo: replySnapshot } : {})
+        });
       }
     } catch (err) {
       console.error('Image pick error:', err);
@@ -575,12 +729,16 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
 
   const handleTextChange = (text) => {
     setInputText(text);
-    if (!socket) return;
+    const s = socketRef.current;
+    if (!s?.connected || chatStateRef.current !== 'chatting') return;
 
-    socket.emit('typing_status', { isTyping: true });
+    s.emit('typing_status', { isTyping: true });
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
     typingTimeoutRef.current = setTimeout(() => {
-      socket.emit('typing_status', { isTyping: false });
+      const currentSocket = socketRef.current;
+      if (currentSocket?.connected) {
+        currentSocket.emit('typing_status', { isTyping: false });
+      }
     }, 1500);
   };
 
@@ -636,9 +794,6 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
             <View style={{ flexDirection: 'row', alignItems: 'center' }}>
               <Text style={styles.personaLabel}>Your Persona: </Text>
               <Text style={styles.personaValue}>{currentUser?.anonymousName || 'Hostel Senior'}</Text>
-            </View>
-            <View style={styles.personaYearTag}>
-              <Text style={styles.personaYearTagText}>{formatYearShort(currentUser?.academicYear)}</Text>
             </View>
           </View>
 
@@ -782,7 +937,9 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
           <TouchableOpacity
             style={styles.cancelPill}
             onPress={() => {
-              if (socket) socket.emit('leave_chat');
+              searchIntentRef.current = false;
+              socketRef.current?.emit('leave_chat');
+              chatStateRef.current = 'idle';
               setChatState('idle');
             }}
           >
@@ -828,13 +985,6 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
               </View>
             </View>
             <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 1 }}>
-              {partnerAcademicYear && String(partnerAcademicYear).toLowerCase() !== 'student' ? (
-                <View style={styles.partnerYearPill}>
-                  <Text style={styles.partnerYearPillText}>
-                    {formatYearShort(partnerAcademicYear)}
-                  </Text>
-                </View>
-              ) : null}
               <Text style={styles.statusDotLine}>
                 • {isPartnerTyping ? 'typing...' : 'Online'}
               </Text>
@@ -874,13 +1024,6 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
         </View>
       </View>
 
-      {/* Chat privacy reminder */}
-      <View style={styles.burnRibbon}>
-        <Text style={styles.burnRibbonText}>
-          Chat is not saved as history by PMC Leela. Participants may save what they see.
-        </Text>
-      </View>
-
       {/* Message Stream */}
       <FlatList
         ref={flatListRef}
@@ -893,38 +1036,54 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
         renderItem={({ item }) => {
           const isMe = item.isMe;
           return (
-            <View style={[styles.msgRow, isMe ? styles.rowMe : styles.rowThem]}>
-              <View style={[styles.chatBubble, isMe ? styles.bubbleMe : styles.bubbleThem]}>
-                {item.type === 'text' && (
-                  <Text style={isMe ? styles.textMe : styles.textThem}>{item.text}</Text>
-                )}
-
-                {item.type === 'image' && (
-                  <TouchableOpacity
-                    activeOpacity={0.9}
-                    onPress={() => setFullImageModal(item.image)}
-                  >
-                    <Image
-                      source={{ uri: item.image }}
-                      style={styles.chatPhoto}
-                      resizeMode="cover"
-                    />
-                  </TouchableOpacity>
-                )}
-
-                <View style={styles.metaLine}>
-                  <Text style={styles.msgTime}>{item.timestamp}</Text>
-                  {isMe && (
-                    <Ionicons
-                      name="checkmark-done"
-                      size={13}
-                      color="#f472b6"
-                      style={{ marginLeft: 4 }}
-                    />
+            <ReplySwipeRow
+              enabled={chatState === 'chatting'}
+              onReply={() => startReply(item)}
+            >
+              <View style={[styles.msgRow, isMe ? styles.rowMe : styles.rowThem]}>
+                <View style={[styles.chatBubble, isMe ? styles.bubbleMe : styles.bubbleThem]}>
+                  {item.replyTo && (
+                    <View style={[styles.replyQuote, isMe ? styles.replyQuoteMe : styles.replyQuoteThem]}>
+                      <Text style={styles.replyQuoteName} numberOfLines={1}>
+                        {item.replyTo.senderAlias || 'Student'}
+                      </Text>
+                      <Text style={styles.replyQuoteText} numberOfLines={2}>
+                        {item.replyTo.preview || 'Message'}
+                      </Text>
+                    </View>
                   )}
+
+                  {item.type === 'text' && (
+                    <Text style={isMe ? styles.textMe : styles.textThem}>{item.text}</Text>
+                  )}
+
+                  {item.type === 'image' && (
+                    <TouchableOpacity
+                      activeOpacity={0.9}
+                      onPress={() => setFullImageModal(item.image)}
+                    >
+                      <Image
+                        source={{ uri: item.image }}
+                        style={styles.chatPhoto}
+                        resizeMode="cover"
+                      />
+                    </TouchableOpacity>
+                  )}
+
+                  <View style={styles.metaLine}>
+                    <Text style={styles.msgTime}>{item.timestamp}</Text>
+                    {isMe && (
+                      <Ionicons
+                        name="checkmark-done"
+                        size={13}
+                        color="#f472b6"
+                        style={{ marginLeft: 4 }}
+                      />
+                    )}
+                  </View>
                 </View>
               </View>
-            </View>
+            </ReplySwipeRow>
           );
         }}
       />
@@ -933,6 +1092,28 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
       {isPartnerTyping && (
         <View style={styles.typingIndicatorBar}>
           <Text style={styles.typingIndicatorText}>{partnerAlias} is typing...</Text>
+        </View>
+      )}
+
+      {replyingTo && (
+        <View style={styles.replyComposerBanner}>
+          <View style={styles.replyComposerAccent} />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.replyBannerName} numberOfLines={1}>
+              Replying to {replyingTo.senderAlias}
+            </Text>
+            <Text style={styles.replyBannerText} numberOfLines={1}>
+              {replyingTo.preview}
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.replyBannerClose}
+            onPress={() => setReplyingTo(null)}
+            accessibilityRole="button"
+            accessibilityLabel="Cancel reply"
+          >
+            <Ionicons name="close" size={18} color="#cbd5e1" />
+          </TouchableOpacity>
         </View>
       )}
 
@@ -949,6 +1130,7 @@ export default function PmcChatScreen({ serverHost, currentUser, authToken, isKe
           value={inputText}
           onChangeText={handleTextChange}
           returnKeyType="send"
+          submitBehavior="submit"
           onSubmitEditing={handleSendText}
         />
 
@@ -1664,5 +1846,74 @@ const styles = StyleSheet.create({
     color: '#94a3b8',
     fontSize: 11,
     fontWeight: '600'
+  },
+  swipeRowContainer: {
+    position: 'relative',
+    width: '100%'
+  },
+  swipeReplyHint: {
+    position: 'absolute',
+    left: 4,
+    top: 0,
+    bottom: 0,
+    justifyContent: 'center',
+    opacity: 0.55
+  },
+  replyQuote: {
+    borderLeftWidth: 2,
+    borderRadius: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    marginBottom: 6,
+    maxWidth: 240
+  },
+  replyQuoteMe: {
+    backgroundColor: 'rgba(0, 0, 0, 0.18)',
+    borderLeftColor: '#fbcfe8'
+  },
+  replyQuoteThem: {
+    backgroundColor: 'rgba(244, 114, 182, 0.10)',
+    borderLeftColor: '#f472b6'
+  },
+  replyQuoteName: {
+    color: '#f9a8d4',
+    fontSize: 11,
+    fontWeight: '700',
+    marginBottom: 2
+  },
+  replyQuoteText: {
+    color: 'rgba(255, 255, 255, 0.78)',
+    fontSize: 12,
+    lineHeight: 16
+  },
+  replyComposerBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    backgroundColor: '#10121d',
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.06)'
+  },
+  replyComposerAccent: {
+    width: 3,
+    alignSelf: 'stretch',
+    borderRadius: 2,
+    backgroundColor: '#f472b6',
+    marginRight: 10
+  },
+  replyBannerName: {
+    color: '#f9a8d4',
+    fontSize: 12,
+    fontWeight: '700'
+  },
+  replyBannerText: {
+    color: '#94a3b8',
+    fontSize: 12,
+    marginTop: 1
+  },
+  replyBannerClose: {
+    padding: 6,
+    marginLeft: 8
   }
 });
